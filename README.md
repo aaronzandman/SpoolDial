@@ -16,7 +16,7 @@ to Spoolman over Wi-Fi.
   `SpoolDial.bin` asset over HTTPS (certificates checked against `SpoolDial/ca_bundle.h`).
 
 ## Releasing
-1. Bump `FW_VERSION` in `SpoolDial/SpoolDial.ino`.
+1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp`.
 2. Commit and push to `main`.
 3. The `release` workflow sees a version with no release yet, builds it, and publishes release
    `vX.Y.Z` with `SpoolDial.bin` + `SpoolDial-merged.bin` (it creates the tag itself).
