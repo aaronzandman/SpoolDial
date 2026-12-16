@@ -26,6 +26,15 @@ Copy `SpoolDial/secrets.example.h` to `SpoolDial/secrets.h` (git-ignored) for a 
 default network. Release builds have none; the network is saved on the Dial once set, and kept
 across updates.
 
+## Settings survive updates
+Settings live in the Dial's NVS area, which over-the-air updates (and installing `SpoolDial.bin`
+from the web page) never touch. Flashing `SpoolDial-merged.bin` over USB rewrites the whole flash
+and erases them, so download a backup first (web page > Updates & maintenance), or flash only
+`SpoolDial.bin` at offset 0x10000.
+
 ## Web page
-Open the Dial's IP (Settings > Wi-Fi status) or http://spooldial.local: Wi-Fi (scan, switch with
-automatic fallback), Spoolman, batch mode, auto update.
+Open the Dial's IP (Settings > Wi-Fi > Status) or http://NAME.local. Sections: live control (see and
+set the selection, read/write tags, Spoolman actions), Wi-Fi, screen, sound, device name, defaults,
+tags, scale (+ calibration), Spoolman, lists (materials, brands with empty-spool weights, colours,
+locations), security (page password, phone-setup password), updates & maintenance (update check,
+firmware upload, settings backup/restore, restart, factory reset). Backups leave passwords out.

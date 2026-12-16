@@ -32,6 +32,8 @@
 #include <ESPmDNS.h>
 #include <NetworkClientSecure.h>
 #include <HTTPUpdate.h>
+#include <Update.h>
+#include <vector>
 #include "ca_bundle.h"
 #if __has_include("secrets.h")
 #include "secrets.h"                         // DEFAULT_WIFI_SSID / DEFAULT_WIFI_PASS (not in the repo)
@@ -42,15 +44,14 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.6.0"
+#define FW_VERSION "1.7.0"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
-// ---------------------------------------------------------------- data
-struct Swatch { uint32_t rgb; const char* name; };
-// The Snapmaker U1 screen's 20 filament colours, in ring order (neutrals, warm, cool,
-// purples & pinks). Values marked "est." were not visible in Snapmaker's screenshot and
-// are estimates; 2D9E59 is the exact value read back from the printer.
-static const Swatch SWATCHES[] = {      // exact values from the U1 "Filament Details" screen, in its order
+// ---------------------------------------------------------------- data (user-editable lists)
+// Everything the user can change lives in Cfg (below) and is stored as JSON in NVS. NVS is not
+// touched by over-the-air updates, so settings survive them; missing keys fall back to defaults.
+struct Swatch { uint32_t rgb; String name; };
+static const Swatch BUILTIN_SW[] = {      // exact values from the U1 "Filament Details" screen, in its order
   {0xFFFFFF, "White"},       {0xE0E0E0, "Light gray"},  {0x8C9099, "Gray"},        {0x000000, "Black"},
   {0x6F4C2F, "Brown"},       {0xFEE5A5, "Cream"},       {0xF4C032, "Amber"},       {0xF8F81C, "Yellow"},
   {0xBEC9A5, "Sage"},        {0x2D9E59, "Green"},       {0x39FF14, "Neon green"},  {0x1B5E20, "Dark green"},
@@ -58,22 +59,70 @@ static const Swatch SWATCHES[] = {      // exact values from the U1 "Filament De
   {0x6C5BB1, "Violet"},      {0x8E24AA, "Purple"},      {0xD81B60, "Raspberry"},   {0xF55A7C, "Pink"},
   {0xE72F1D, "Red"},         {0xF3D6E5, "Light pink"},  {0xF78E0E, "Orange"},      {0xE65100, "Dark orange"},
 };
-static const int NSW = sizeof(SWATCHES) / sizeof(SWATCHES[0]);
+static const int N_BUILTIN_SW = sizeof(BUILTIN_SW) / sizeof(BUILTIN_SW[0]);
 
-struct Material { const char* name; int tmin; int tmax; };
-static const Material MATERIALS[] = {
+struct Material { String name; int tmin; int tmax; };
+static const Material DEF_MATS[] = {
   {"PLA", 190, 220}, {"PLA+", 200, 230}, {"PLA-CF", 200, 230}, {"PETG", 220, 250},
   {"PETG-CF", 230, 260}, {"ABS", 240, 270}, {"ASA", 240, 270}, {"TPU", 210, 230},
   {"PA", 260, 290}, {"PA-CF", 260, 290}, {"PC", 260, 290}, {"PVA", 190, 210}, {"HIPS", 220, 250},
 };
-static const int NMAT = sizeof(MATERIALS) / sizeof(MATERIALS[0]);
-
-static const char* BRANDS[] = {
-  "Generic", "Snapmaker", "Anycubic", "Bambu", "Elegoo", "eSun", "Polymaker",
-  "Sunlu", "Overture", "Jayo", "Creality", "Kingroon",
+// Typical empty 1 kg spool per brand, from SpoolmanDB (Nov 2026). Editable per brand.
+struct BrandDef { const char* name; float tare; };
+static const BrandDef DEF_BRANDS[] = {
+  {"Generic", 0}, {"Snapmaker", 154}, {"Anycubic", 127}, {"Bambu", 250}, {"Elegoo", 154}, {"eSun", 170},
+  {"Polymaker", 140}, {"Sunlu", 189}, {"Overture", 155}, {"Jayo", 120}, {"Creality", 120}, {"Kingroon", 142},
 };
-static const int NBRAND = sizeof(BRANDS) / sizeof(BRANDS[0]);
 
+struct Cfg {
+  String name = "SpoolDial";
+  // screen
+  int bright = 160, dimLevel = 25, dimAfter = 60, offAfter = 900; bool rot180 = false;
+  // sound
+  bool sound = true; int vol = 128; bool clkDial = true, clkTouch = true, sndTag = true;
+  // defaults
+  bool startDefaults = false; String defMat = "PLA", defBrand = "Generic"; uint32_t defRgb = 0x2D9E59;
+  bool readReplace = true;
+  // tags
+  bool autoRead = true, wWeight = true, wSpool = true, wTemps = true, protect = false, batch = false;
+  // scale
+  int unit = 0; float cal = 1.0f; int fullNet = 1000;       // unit: 0 g, 1 kg, 2 %
+  // spoolman
+  bool smOn = false; String smUrl = "http://"; bool smAutoSend = true, smArchivedNew = false, smTagField = true;
+  bool smLists = false, smTares = false; String smLocation = ""; int smMismatch = 50, smArchiveBelow = 0;
+  // updates / security
+  bool autoUpdate = true; String webPass = "", apPass = "spooldial";
+  // lists
+  std::vector<Material> mats; std::vector<String> brands; std::vector<float> tares;   // tares[i] for brands[i]
+  std::vector<uint32_t> hideCol; std::vector<Swatch> custCol; std::vector<String> locations;
+};
+static Cfg cfg;
+
+// working lists (built from cfg; Spoolman can replace brands/materials while connected)
+static std::vector<Swatch> SWATCHES;
+static std::vector<Material> MATERIALS;
+static std::vector<String> BRANDS;
+#define NSW ((int)SWATCHES.size())
+#define NMAT ((int)MATERIALS.size())
+#define NBRAND ((int)BRANDS.size())
+
+static void cfgDefaults() {
+  cfg = Cfg();
+  for (auto& m : DEF_MATS) cfg.mats.push_back(m);
+  for (auto& b : DEF_BRANDS) { cfg.brands.push_back(b.name); cfg.tares.push_back(b.tare); }
+  cfg.locations = { "Drybox", "Shelf", "ACE slot 1", "ACE slot 2", "ACE slot 3", "ACE slot 4" };
+}
+static void buildLists() {
+  SWATCHES.clear();
+  for (int i = 0; i < N_BUILTIN_SW; i++) {
+    bool hid = false; for (auto h : cfg.hideCol) if (h == BUILTIN_SW[i].rgb) hid = true;
+    if (!hid) SWATCHES.push_back(BUILTIN_SW[i]);
+  }
+  for (auto& c : cfg.custCol) SWATCHES.push_back(c);
+  if (SWATCHES.empty()) SWATCHES.push_back(BUILTIN_SW[0]);
+  MATERIALS = cfg.mats; if (MATERIALS.empty()) MATERIALS.push_back(DEF_MATS[0]);
+  BRANDS = cfg.brands; if (BRANDS.empty()) BRANDS.push_back("Generic");
+}
 
 // current selection
 static int      selSwatch = 9;          // -1 = custom colour from a tag
@@ -84,6 +133,7 @@ static int      selBrand = 0;           // -1 = custom brand from a tag
 static int      selSpool = -1;          // Spoolman spool id, -1 = none
 static float    smTare = 0;             // empty-spool weight from Spoolman for selSpool (0 = unknown)
 static String   selBrandName = "Generic";
+static uint32_t lastActivity = 0;
 static bool     batch = false;
 
 // ---------------------------------------------------------------- hardware
@@ -182,7 +232,8 @@ static String colorName(uint32_t rgb) {
   return cap;
 }
 
-static void beep(int f, int ms) { M5Dial.Speaker.tone(f, ms); }
+static void beep(int f, int ms) { if (cfg.sound && cfg.clkTouch) M5Dial.Speaker.tone(f, ms); }
+static void tagSnd(int f, int ms) { if (cfg.sound && cfg.sndTag) M5Dial.Speaker.tone(f, ms); }
 
 // status line
 static String statusText = "";
@@ -223,14 +274,13 @@ static void detectHardware() {
   else scaleBus = SB_NONE;
   exPortA();
 }
-
 static bool scaleOk = false;
-static float grams = 0;
+static float grams = 0, gramsRaw = 0;     // grams = raw * calibration factor
 static bool readScale() {
   if (scaleBus == SB_NONE || !scaleSelect()) return false;
   uint8_t d[4];
   bool ok = M5.Ex_I2C.readRegister(SCALE_ADDR, 0x10, d, 4, 400000);
-  if (ok) { float f; memcpy(&f, d, 4); if (isfinite(f)) grams = f; else ok = false; }
+  if (ok) { float f; memcpy(&f, d, 4); if (isfinite(f)) { gramsRaw = f; grams = f * cfg.cal; } else ok = false; }
   return ok;
 }
 static void zeroScale() {
@@ -239,39 +289,20 @@ static void zeroScale() {
   M5.Ex_I2C.writeRegister(SCALE_ADDR, 0x50, &one, 1, 400000);
 }
 
-// Typical empty 1 kg spool per brand, from SpoolmanDB (github.com/Donkie/SpoolmanDB, Nov 2026).
-// Weighing one of your own empty spools (hold the weight) replaces the value for that brand.
-static const float STD_SPOOL_G[] = {
-  0,     // Generic   - unknown, weigh one
-  154,   // Snapmaker
-  127,   // Anycubic  (plastic; cardboard 125)
-  250,   // Bambu     (reusable plastic spool)
-  154,   // Elegoo
-  170,   // eSun      (cardboard; plastic 240)
-  140,   // Polymaker (cardboard)
-  189,   // Sunlu     (plastic)
-  155,   // Overture  (cardboard)
-  120,   // Jayo      (1.1 kg cardboard)
-  120,   // Creality
-  142,   // Kingroon
-};
-static bool tareIsLearned(int brand) {
-  if (brand < 0) return false;
-  char k[8]; snprintf(k, sizeof k, "t%d", brand);
-  return prefs.getFloat(k, 0) > 0;
+// empty-spool weights, by brand name (user table; Spoolman's vendor weights when that option is on)
+static void saveCfg();
+static std::vector<String> smVendorName; static std::vector<float> smVendorTare;
+static float tareForName(const String& b) {
+  if (cfg.smTares) for (size_t i = 0; i < smVendorName.size(); i++) if (smVendorName[i].equalsIgnoreCase(b) && smVendorTare[i] > 0) return smVendorTare[i];
+  for (size_t i = 0; i < cfg.brands.size(); i++) if (cfg.brands[i].equalsIgnoreCase(b)) return cfg.tares[i];
+  return 0;
 }
-static float tareFor(int brand) {
-  if (brand < 0) return 0;
-  char k[8]; snprintf(k, sizeof k, "t%d", brand);
-  float g = prefs.getFloat(k, 0);
-  if (g > 0) return g;
-  return brand < (int)(sizeof STD_SPOOL_G / sizeof STD_SPOOL_G[0]) ? STD_SPOOL_G[brand] : 0;
+static float tareFor(int) { return tareForName(selBrandName); }
+static bool tareIsLearned(int) { return tareForName(selBrandName) > 0; }
+static void setTare(int, float g) {
+  for (size_t i = 0; i < cfg.brands.size(); i++) if (cfg.brands[i].equalsIgnoreCase(selBrandName)) { cfg.tares[i] = g; saveCfg(); return; }
+  cfg.brands.push_back(selBrandName); cfg.tares.push_back(g); saveCfg();
 }
-static void setTare(int brand, float g) {
-  char k[8]; snprintf(k, sizeof k, "t%d", brand);
-  prefs.putFloat(k, g);
-}
-
 // ---------------------------------------------------------------- NFC / OpenSpool
 static int lastWrittenG = -1;
 struct TagInfo { bool ok; String mat, col, brand; String uid; String err; int weightG = -1; int smId = -1; };
@@ -391,7 +422,7 @@ static TagInfo readTag(Rc522& r) {
 
 static String curMatTemps(int& tmin, int& tmax) {
   tmin = tmax = 0;
-  if (selMat >= 0) { tmin = MATERIALS[selMat].tmin; tmax = MATERIALS[selMat].tmax; }
+  if (selMat >= 0 && cfg.wTemps) { tmin = MATERIALS[selMat].tmin; tmax = MATERIALS[selMat].tmax; }
   return selMatName;
 }
 
@@ -406,14 +437,15 @@ static bool writeTag(Rc522& r, String& err) {
   // remaining filament, when a spool is on the scale and we know its empty weight
   int wg = -1;
   float t0 = selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand);
-  if (scaleBus != SB_NONE && scaleOk && t0 > 0 && grams > t0 + 2) wg = (int)roundf(grams - t0);
+  if (cfg.wWeight && scaleBus != SB_NONE && scaleOk && t0 > 0 && grams > t0 + 2) wg = (int)roundf(grams - t0);
+  int sid = cfg.wSpool ? selSpool : -1;
   lastWrittenG = wg;
-  int n = encodeOpenSpool(data, min(cap, (int)sizeof data), mat, hex6(selRgb), selBrandName, tmin, tmax, wg, selSpool);
+  int n = encodeOpenSpool(data, min(cap, (int)sizeof data), mat, hex6(selRgb), selBrandName, tmin, tmax, wg, sid);
   if (n < 0 && wg >= 0) {   // NTAG213 is tight: drop the weight, then the Spoolman id, before giving up
     lastWrittenG = -1;
-    n = encodeOpenSpool(data, min(cap, (int)sizeof data), mat, hex6(selRgb), selBrandName, tmin, tmax, -1, selSpool);
+    n = encodeOpenSpool(data, min(cap, (int)sizeof data), mat, hex6(selRgb), selBrandName, tmin, tmax, -1, sid);
   }
-  if (n < 0 && selSpool >= 0)
+  if (n < 0 && sid >= 0)
     n = encodeOpenSpool(data, min(cap, (int)sizeof data), mat, hex6(selRgb), selBrandName, tmin, tmax);
   if (n < 0) { err = "Tag too small"; return false; }
   for (int off = 0; off < n; off += 4) {
@@ -457,10 +489,10 @@ static void doWrite(ReaderState& s) {
   if (ok) {
     setStatus("Written  " + selMatName + " " + colorName(selRgb) +
               (lastWrittenG >= 0 ? "  " + String(lastWrittenG) + " g" : ""), 0x40E060);
-    flash(0x40E060); beep(2400, 60); delay(70); beep(3200, 90);
+    flash(0x40E060); tagSnd(2400, 60); delay(70); tagSnd(3200, 90);
   } else {
     setStatus(err, 0xFF5050);
-    flash(0xFF3030); beep(500, 300);
+    flash(0xFF3030); tagSnd(500, 300);
   }
 }
 
@@ -473,6 +505,7 @@ static bool selectAgain(ReaderState& s) {   // wake a halted tag and select it
 }
 
 static void onTagSpoolId(int id);        // Spoolman link (defined in the network section)
+static void handleTagData(const TagInfo& t, const String& uid, bool manual);   // UI section
 
 static void pollReader(ReaderState& s) {
   if (!s.enabled) return;
@@ -489,21 +522,13 @@ static void pollReader(ReaderState& s) {
     return;
   }
   s.present = true; s.misses = 0; s.uid = uidStr(s.r->uid); needDraw = true;
+  lastActivity = millis();
   if (batch) {
     doWrite(s);
-  } else {
+  } else if (cfg.autoRead) {
     TagInfo t = readTag(*s.r);
-    if (t.ok) {
-      applyTag(t); dirty = true; lastChange = millis();
-      onTagSpoolId(t.smId);
-      setStatus("Tag: " + selMatName + " " + colorName(selRgb) +
-                (t.weightG >= 0 ? "  " + String(t.weightG) + " g" : ""), 0x60C0FF, 4000);
-      flash(0x60C0FF, 400); beep(2000, 60);
-    } else {
-      setStatus(t.err + "  (" + t.uid.substring(0, 8) + ")", 0xFFC040, 4000);
-      flash(0xFFC040, 400); beep(1200, 80);
-    }
-  }
+    handleTagData(t, s.uid, false);
+  } else setStatus("Tag on reader - press READ", 0x60C0FF, 3000);
   s.r->PICC_HaltA();
 }
 
@@ -513,31 +538,115 @@ static ReaderState* presentReader() {
 }
 
 // ---------------------------------------------------------------- persistence
-static void saveSel() {
-  prefs.putInt("sw3", selSwatch); prefs.putUInt("rgb", selRgb);
-  prefs.putInt("mat", selMat); prefs.putString("matn", selMatName);
-  prefs.putInt("br", selBrand); prefs.putString("brn", selBrandName);
-  prefs.putBool("batch", batch); prefs.putInt("spool", selSpool); prefs.putFloat("smtare", smTare);
+// cfg -> JSON. Passwords are left out of backups (withSecrets = false).
+static void cfgToJson(JsonDocument& d, bool withSecrets) {
+  d["fw"] = FW_VERSION; d["name"] = cfg.name;
+  JsonObject s = d["screen"].to<JsonObject>(); s["bright"] = cfg.bright; s["dimLevel"] = cfg.dimLevel;
+  s["dimAfter"] = cfg.dimAfter; s["offAfter"] = cfg.offAfter; s["rot180"] = cfg.rot180;
+  JsonObject a = d["sound"].to<JsonObject>(); a["on"] = cfg.sound; a["vol"] = cfg.vol;
+  a["dial"] = cfg.clkDial; a["touch"] = cfg.clkTouch; a["tag"] = cfg.sndTag;
+  JsonObject df = d["defaults"].to<JsonObject>(); df["useAtStart"] = cfg.startDefaults; df["mat"] = cfg.defMat;
+  df["brand"] = cfg.defBrand; df["color"] = hex6(cfg.defRgb); df["readReplaces"] = cfg.readReplace;
+  JsonObject t = d["tags"].to<JsonObject>(); t["autoRead"] = cfg.autoRead; t["weight"] = cfg.wWeight;
+  t["spool"] = cfg.wSpool; t["temps"] = cfg.wTemps; t["protect"] = cfg.protect; t["batch"] = cfg.batch;
+  JsonObject sc = d["scale"].to<JsonObject>(); sc["unit"] = cfg.unit; sc["cal"] = cfg.cal; sc["fullNet"] = cfg.fullNet;
+  JsonObject sm = d["spoolman"].to<JsonObject>(); sm["on"] = cfg.smOn; sm["url"] = cfg.smUrl;
+  sm["autoSend"] = cfg.smAutoSend; sm["archivedNew"] = cfg.smArchivedNew; sm["tagField"] = cfg.smTagField;
+  sm["lists"] = cfg.smLists; sm["tares"] = cfg.smTares; sm["location"] = cfg.smLocation;
+  sm["mismatch"] = cfg.smMismatch; sm["archiveBelow"] = cfg.smArchiveBelow;
+  d["autoUpdate"] = cfg.autoUpdate;
+  if (withSecrets) { d["webPass"] = cfg.webPass; d["apPass"] = cfg.apPass; }
+  JsonArray m = d["materials"].to<JsonArray>();
+  for (auto& x : cfg.mats) { JsonObject o = m.add<JsonObject>(); o["name"] = x.name; o["tmin"] = x.tmin; o["tmax"] = x.tmax; }
+  JsonArray b = d["brands"].to<JsonArray>();
+  for (size_t i = 0; i < cfg.brands.size(); i++) { JsonObject o = b.add<JsonObject>(); o["name"] = cfg.brands[i]; o["spool_g"] = cfg.tares[i]; }
+  JsonArray h = d["hiddenColors"].to<JsonArray>(); for (auto c : cfg.hideCol) h.add(hex6(c));
+  JsonArray cc = d["customColors"].to<JsonArray>();
+  for (auto& c : cfg.custCol) { JsonObject o = cc.add<JsonObject>(); o["hex"] = hex6(c.rgb); o["name"] = c.name; }
+  JsonArray l = d["locations"].to<JsonArray>(); for (auto& x : cfg.locations) l.add(x);
 }
-static void loadSel() {
-  selSwatch = prefs.getInt("sw3", 9); selRgb = prefs.getUInt("rgb", SWATCHES[9].rgb);
-  if (selSwatch >= NSW) selSwatch = 9;
-  if (selSwatch >= 0) selRgb = SWATCHES[selSwatch].rgb;
-  selMat = prefs.getInt("mat", 0); selMatName = prefs.getString("matn", "PLA");
-  selBrand = prefs.getInt("br", 0); selBrandName = prefs.getString("brn", "Generic");
-  batch = prefs.getBool("batch", false);
-  selSpool = prefs.getInt("spool", -1); smTare = prefs.getFloat("smtare", 0);
+template <typename T> static void getIf(JsonVariantConst v, T& dst) { if (!v.isNull()) dst = v.as<T>(); }
+static uint32_t hexToRgb(const String& h) { String x = h; x.replace("#", ""); return strtoul(x.c_str(), nullptr, 16) & 0xFFFFFF; }
+static void cfgFromJson(JsonVariantConst d) {      // partial updates allowed: only keys present change
+  getIf(d["name"], cfg.name);
+  JsonVariantConst s = d["screen"]; getIf(s["bright"], cfg.bright); getIf(s["dimLevel"], cfg.dimLevel);
+  getIf(s["dimAfter"], cfg.dimAfter); getIf(s["offAfter"], cfg.offAfter); getIf(s["rot180"], cfg.rot180);
+  JsonVariantConst a = d["sound"]; getIf(a["on"], cfg.sound); getIf(a["vol"], cfg.vol);
+  getIf(a["dial"], cfg.clkDial); getIf(a["touch"], cfg.clkTouch); getIf(a["tag"], cfg.sndTag);
+  JsonVariantConst df = d["defaults"]; getIf(df["useAtStart"], cfg.startDefaults); getIf(df["mat"], cfg.defMat);
+  getIf(df["brand"], cfg.defBrand); if (!df["color"].isNull()) cfg.defRgb = hexToRgb(df["color"].as<String>());
+  getIf(df["readReplaces"], cfg.readReplace);
+  JsonVariantConst t = d["tags"]; getIf(t["autoRead"], cfg.autoRead); getIf(t["weight"], cfg.wWeight);
+  getIf(t["spool"], cfg.wSpool); getIf(t["temps"], cfg.wTemps); getIf(t["protect"], cfg.protect); getIf(t["batch"], cfg.batch);
+  JsonVariantConst sc = d["scale"]; getIf(sc["unit"], cfg.unit); getIf(sc["cal"], cfg.cal); getIf(sc["fullNet"], cfg.fullNet);
+  JsonVariantConst sm = d["spoolman"]; getIf(sm["on"], cfg.smOn); getIf(sm["url"], cfg.smUrl);
+  getIf(sm["autoSend"], cfg.smAutoSend); getIf(sm["archivedNew"], cfg.smArchivedNew); getIf(sm["tagField"], cfg.smTagField);
+  getIf(sm["lists"], cfg.smLists); getIf(sm["tares"], cfg.smTares); getIf(sm["location"], cfg.smLocation);
+  getIf(sm["mismatch"], cfg.smMismatch); getIf(sm["archiveBelow"], cfg.smArchiveBelow);
+  getIf(d["autoUpdate"], cfg.autoUpdate);
+  if (!d["webPass"].isNull()) cfg.webPass = d["webPass"].as<String>();
+  if (!d["apPass"].isNull() && d["apPass"].as<String>().length() >= 8) cfg.apPass = d["apPass"].as<String>();
+  if (d["materials"].is<JsonArrayConst>()) { cfg.mats.clear();
+    for (JsonVariantConst o : d["materials"].as<JsonArrayConst>()) { String n = o["name"] | ""; n.trim();
+      if (n.length()) cfg.mats.push_back({ n, o["tmin"] | 0, o["tmax"] | 0 }); } }
+  if (d["brands"].is<JsonArrayConst>()) { cfg.brands.clear(); cfg.tares.clear();
+    for (JsonVariantConst o : d["brands"].as<JsonArrayConst>()) { String n = o["name"] | ""; n.trim();
+      if (n.length()) { cfg.brands.push_back(n); cfg.tares.push_back(o["spool_g"] | 0.0f); } } }
+  if (d["hiddenColors"].is<JsonArrayConst>()) { cfg.hideCol.clear();
+    for (JsonVariantConst v : d["hiddenColors"].as<JsonArrayConst>()) cfg.hideCol.push_back(hexToRgb(v.as<String>())); }
+  if (d["customColors"].is<JsonArrayConst>()) { cfg.custCol.clear();
+    for (JsonVariantConst o : d["customColors"].as<JsonArrayConst>()) { String hx = o["hex"] | ""; String n = o["name"] | "";
+      if (hx.length() >= 6) cfg.custCol.push_back({ hexToRgb(hx), n.length() ? n : "#" + hx }); } }
+  if (d["locations"].is<JsonArrayConst>()) { cfg.locations.clear();
+    for (JsonVariantConst v : d["locations"].as<JsonArrayConst>()) { String x = v.as<String>(); x.trim(); if (x.length()) cfg.locations.push_back(x); } }
+  cfg.bright = constrain(cfg.bright, 5, 255); cfg.dimLevel = constrain(cfg.dimLevel, 0, 255); cfg.vol = constrain(cfg.vol, 0, 255);
+  if (cfg.cal <= 0.01f || cfg.cal > 100) cfg.cal = 1; if (cfg.fullNet < 1) cfg.fullNet = 1000;
+}
+static void saveCfg() {
+  JsonDocument d; cfgToJson(d, true);
+  String s; serializeJson(d, s); prefs.putString("cfg", s);
+}
+static void loadCfg() {
+  cfgDefaults();
+  String s = prefs.getString("cfg", "");
+  if (s.length()) { JsonDocument d; if (!deserializeJson(d, s)) cfgFromJson(d.as<JsonVariantConst>()); }
+  else {                                   // first start on this firmware: carry over older settings
+    cfg.smOn = prefs.getBool("sm", false); cfg.smUrl = prefs.getString("smurl", "http://");
+    cfg.autoUpdate = prefs.getBool("autoupd", true); cfg.batch = prefs.getBool("batch", false);
+    for (size_t i = 0; i < cfg.brands.size(); i++) { char k[8]; snprintf(k, sizeof k, "t%d", (int)i);
+      float g = prefs.getFloat(k, 0); if (g > 0) cfg.tares[i] = g; }
+    saveCfg();
+  }
+  buildLists();
 }
 
+static void resolveSel() {               // indices into the working lists, from the names/values
+  selMat = -1; for (int i = 0; i < NMAT; i++) if (MATERIALS[i].name.equalsIgnoreCase(selMatName)) selMat = i;
+  selBrand = -1; for (int i = 0; i < NBRAND; i++) if (BRANDS[i].equalsIgnoreCase(selBrandName)) selBrand = i;
+  selSwatch = -1; for (int i = 0; i < NSW; i++) if (SWATCHES[i].rgb == selRgb) selSwatch = i;
+}
+static void saveSel() {
+  prefs.putUInt("rgb", selRgb); prefs.putString("matn", selMatName); prefs.putString("brn", selBrandName);
+  prefs.putInt("spool", selSpool); prefs.putFloat("smtare", smTare);
+}
+static void loadSel() {
+  if (cfg.startDefaults) { selMatName = cfg.defMat; selBrandName = cfg.defBrand; selRgb = cfg.defRgb; selSpool = -1; smTare = 0; }
+  else {
+    selRgb = prefs.getUInt("rgb", cfg.defRgb); selMatName = prefs.getString("matn", cfg.defMat);
+    selBrandName = prefs.getString("brn", cfg.defBrand);
+    selSpool = prefs.getInt("spool", -1); smTare = prefs.getFloat("smtare", 0);
+  }
+  resolveSel();
+}
 // ---------------------------------------------------------------- network: Wi-Fi + Spoolman
 // Settings live in NVS. Wi-Fi joins in the background; every Spoolman request runs in its own
 // FreeRTOS task on core 0, so the screen and the dial never wait for the network.
-static bool   wifiOn = true, smOn = false;     // Wi-Fi is always on
-static bool   autoUpdate = true;                // check GitHub daily and install newer firmware
-static String wifiSsid = "", wifiPass = "", smUrl = "http://";
+static bool   wifiOn = true;                   // Wi-Fi is always on
+#define smOn (cfg.smOn)
+#define smUrl (cfg.smUrl)
+static String wifiSsid = "", wifiPass = "";
 static bool   apMode = false;
 static String apName;
-static const char* AP_PASS = "spooldial";
 static WebServer* web = nullptr;
 static bool   smReachable = false;
 
@@ -547,12 +656,9 @@ static bool usingDefaultWifi = false;
 static void loadNet() {
   wifiOn = true; wifiSsid = prefs.getString("ssid", ""); wifiPass = prefs.getString("pass", "");
   if (!wifiSsid.length()) { wifiSsid = DEF_SSID; wifiPass = DEF_PASS; usingDefaultWifi = wifiSsid.length() > 0; }
-  autoUpdate = prefs.getBool("autoupd", true);
-  smOn = prefs.getBool("sm", false); smUrl = prefs.getString("smurl", "http://");
 }
 static void saveNet() {
-  prefs.putBool("wifi", wifiOn); prefs.putString("ssid", wifiSsid); prefs.putString("pass", wifiPass);
-  prefs.putBool("sm", smOn); prefs.putString("smurl", smUrl); prefs.putBool("autoupd", autoUpdate);
+  prefs.putString("ssid", wifiSsid); prefs.putString("pass", wifiPass); saveCfg();
 }
 static bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
 
@@ -597,12 +703,21 @@ static void netApply() {                 // (re)start Wi-Fi to match the setting
 }
 
 // ---- Spoolman worker
-enum JobType { J_NONE, J_FETCH, J_MEASURE, J_CREATE, J_PING, J_UPDCHECK };
-struct SmJob { JobType type = J_NONE; int id = -1; float gross = 0; float tare = 0; String mat, brand, col, colName; };
-struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col; float tare = 0; float remaining = -1;
-                  String newVer, binUrl; bool forced = false; };
+// One job at a time runs in its own FreeRTOS task on core 0; the main loop picks up the result.
+enum JobType { J_NONE, J_FETCH, J_MEASURE, J_CREATE, J_PING, J_UPDCHECK, J_LIST, J_FINDTAG, J_SETTAG,
+               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH };
+struct SmJob { JobType type = J_NONE; int id = -1; float gross = 0; float tare = 0; String mat, brand, col, colName, str;
+               int mode = 0; std::vector<std::pair<int, float>> pend; };
+struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location;
+                  float tare = 0; float remaining = -1, initial = 0; String newVer, binUrl; bool forced = false; int mode = 0;
+                  std::vector<int> ids; std::vector<String> labels;                  // spool list
+                  std::vector<String> vNames; std::vector<float> vTares; std::vector<String> mats;   // Spoolman lists
+                  std::vector<std::pair<int, float>> failed; int done = 0; bool unreachable = false; };
 static SmJob job; static SmResult res;
 static volatile bool jobPending = false, resReady = false;
+static const char* TAG_FIELD = "spooldial_tag";
+static int pendingArchive = -1, pendingFetch = -1, pendingTag = -1;   // follow-up jobs, queued when the worker is free
+static bool pendingLists = false;
 
 static String smBase() { String u = smUrl; u.trim(); while (u.endsWith("/")) u.remove(u.length() - 1);
   if (!u.startsWith("http")) u = "http://" + u; return u + "/api/v1"; }
@@ -643,6 +758,8 @@ static void readSpool(JsonDocument& d, SmResult& r) {
   r.col = String((const char*)(d["filament"]["color_hex"] | "")); r.col.replace("#", ""); r.col.toUpperCase();
   r.tare = d["spool_weight"] | (d["filament"]["spool_weight"] | (d["filament"]["vendor"]["empty_spool_weight"] | 0.0f));
   r.remaining = d["remaining_weight"] | -1.0f;
+  r.initial = d["initial_weight"] | (d["filament"]["weight"] | 0.0f);
+  r.location = String((const char*)(d["location"] | ""));
 }
 
 // ---- firmware updates from GitHub releases (tag vX.Y.Z with an asset named SpoolDial.bin)
@@ -669,20 +786,37 @@ static void checkUpdate(SmResult& r) {
   if (!r.ok) r.err = "Update info unreadable";
 }
 
+static String netErr(int code, const char* what) {
+  return code < 0 ? String("Spoolman not reachable") : String("Spoolman ") + what + " error " + String(code);
+}
+static bool smEnsureTagField() {          // custom spool field that holds the tag's own ID
+  static bool ok = false; if (ok) return true;
+  JsonDocument d; int code = smHttp("GET", "/field/spool", "", d);
+  if (code == 200) for (JsonObject f : d.as<JsonArray>()) if (String((const char*)(f["key"] | "")) == TAG_FIELD) { ok = true; return true; }
+  code = smHttp("POST", String("/field/spool/") + TAG_FIELD, "{\"name\":\"SpoolDial tag\",\"field_type\":\"text\"}", d);
+  ok = code == 200; return ok;
+}
+static String spoolEntryLabel(JsonObject s) {
+  String l = "#" + String((int)(s["id"] | 0)) + " " + String((const char*)(s["filament"]["material"] | ""));
+  String n = String((const char*)(s["filament"]["name"] | "")); if (n.length()) l += " " + n;
+  float rem = s["remaining_weight"] | -1.0f; if (rem >= 0) l += " " + String((int)roundf(rem)) + "g";
+  return l;
+}
+
 static void runJob(const SmJob& j, SmResult& r) {
-  r = SmResult(); r.type = j.type; r.forced = j.id == 1;
-  if (!wifiUp()) { r.err = "Wi-Fi not connected"; return; }
+  r = SmResult(); r.type = j.type; r.forced = j.id == 1 && j.type == J_UPDCHECK; r.mode = j.mode; r.id = j.id;
+  if (!wifiUp()) { r.err = "Wi-Fi not connected"; r.unreachable = true; return; }
   if (j.type == J_UPDCHECK) { checkUpdate(r); return; }
   JsonDocument d; int code;
   switch (j.type) {
     case J_PING:
       code = smHttp("GET", "/info", "", d);
-      r.ok = code == 200; if (!r.ok) r.err = code < 0 ? "Spoolman not reachable" : "Spoolman error " + String(code);
+      r.ok = code == 200; if (!r.ok) { r.err = netErr(code, "info"); r.unreachable = code < 0; }
       return;
     case J_FETCH:
       code = smHttp("GET", "/spool/" + String(j.id), "", d);
       if (code == 200) { readSpool(d, r); r.ok = true; }
-      else r.err = code == 404 ? "Spool #" + String(j.id) + " not found" : code < 0 ? "Spoolman not reachable" : "Spoolman error " + String(code);
+      else { r.err = code == 404 ? "Spool #" + String(j.id) + " not found" : netErr(code, "spool"); r.unreachable = code < 0; }
       return;
     case J_MEASURE: {
       String b = "{\"weight\":" + String(j.gross, 1) + "}";
@@ -693,26 +827,31 @@ static void runJob(const SmJob& j, SmResult& r) {
         code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
       }
       if (code == 200) { readSpool(d, r); r.ok = true; }
-      else r.err = code < 0 ? "Spoolman not reachable" : "Spoolman weight error " + String(code);
+      else { r.err = netErr(code, "weight"); r.unreachable = code < 0; if (r.unreachable) r.failed.push_back({ j.id, j.gross }); }
       return;
     }
+    case J_FLUSH:                                           // send weights saved while Spoolman was offline
+      for (auto& p : j.pend) {
+        code = smHttp("PUT", "/spool/" + String(p.first) + "/measure", "{\"weight\":" + String(p.second, 1) + "}", d);
+        if (code == 200 || code == 404) r.done++; else r.failed.push_back(p);
+      }
+      r.ok = r.failed.empty(); if (!r.ok) { r.err = "Spoolman: " + String(r.failed.size()) + " weights still queued"; r.unreachable = true; }
+      return;
     case J_CREATE: {
-      // vendor: find by exact name, else create
-      int vid = -1;
+      int vid = -1;                                         // vendor: find by exact name, else create
       if (j.brand.length() && !j.brand.equalsIgnoreCase("Generic")) {
         code = smHttp("GET", "/vendor?name=" + urlEnc(j.brand), "", d);
         if (code == 200) for (JsonObject v : d.as<JsonArray>()) if (j.brand.equalsIgnoreCase((const char*)(v["name"] | ""))) { vid = v["id"]; break; }
         if (vid < 0) {
-          JsonDocument q; q["name"] = j.brand; String b; serializeJson(q, b);
+          JsonDocument q; q["name"] = j.brand; if (j.tare > 0) q["empty_spool_weight"] = j.tare;
+          String b; serializeJson(q, b);
           code = smHttp("POST", "/vendor", b, d);
-          if (code != 200) { r.err = "Spoolman vendor error " + String(code); return; }
+          if (code != 200) { r.err = netErr(code, "vendor"); return; }
           vid = d["id"];
         }
       }
-      // filament: same vendor + material + colour, else create
-      int fid = -1;
-      String qs = "/filament?material=" + urlEnc(j.mat) + (vid >= 0 ? "&vendor.id=" + String(vid) : "");
-      code = smHttp("GET", qs, "", d);
+      int fid = -1;                                         // filament: same vendor + material + colour, else create
+      code = smHttp("GET", "/filament?material=" + urlEnc(j.mat) + (vid >= 0 ? "&vendor.id=" + String(vid) : ""), "", d);
       if (code == 200) for (JsonObject f : d.as<JsonArray>()) {
         String c = String((const char*)(f["color_hex"] | "")); c.replace("#", "");
         int fv = f["vendor"]["id"] | -1;
@@ -720,21 +859,85 @@ static void runJob(const SmJob& j, SmResult& r) {
       }
       if (fid < 0) {
         JsonDocument q; q["name"] = j.mat + " " + j.colName; q["material"] = j.mat; q["color_hex"] = j.col;
-        q["density"] = densityFor(j.mat); q["diameter"] = 1.75; q["weight"] = 1000;
+        q["density"] = densityFor(j.mat); q["diameter"] = 1.75; q["weight"] = cfg.fullNet;
         if (vid >= 0) q["vendor_id"] = vid;
         if (j.tare > 0) q["spool_weight"] = j.tare;
         String b; serializeJson(q, b);
         code = smHttp("POST", "/filament", b, d);
-        if (code != 200) { r.err = "Spoolman filament error " + String(code); return; }
+        if (code != 200) { r.err = netErr(code, "filament"); return; }
         fid = d["id"];
       }
-      JsonDocument q; q["filament_id"] = fid;
+      JsonDocument q; q["filament_id"] = fid; q["initial_weight"] = cfg.fullNet;      // full net weight -> correct "% left"
       if (j.tare > 0) q["spool_weight"] = j.tare;
       if (j.gross > j.tare + 5 && j.tare > 0) q["remaining_weight"] = j.gross - j.tare;
+      if (cfg.smLocation.length()) q["location"] = cfg.smLocation;
+      if (cfg.smArchivedNew) q["archived"] = true;
+      if (cfg.smTagField && j.str.length() && smEnsureTagField()) q["extra"][TAG_FIELD] = "\"" + j.str + "\"";
       String b; serializeJson(q, b);
       code = smHttp("POST", "/spool", b, d);
-      if (code != 200) { r.err = "Spoolman spool error " + String(code); return; }
+      if (code != 200) { r.err = netErr(code, "spool"); return; }
       readSpool(d, r); r.ok = true;
+      return;
+    }
+    case J_SETTAG: {                                        // remember this tag's ID on the spool
+      if (!smEnsureTagField()) { r.err = "Spoolman: can't add the tag field"; return; }
+      JsonDocument q; q["extra"][TAG_FIELD] = "\"" + j.str + "\""; String b; serializeJson(q, b);
+      code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
+      r.ok = code == 200; if (!r.ok) r.err = netErr(code, "tag");
+      return;
+    }
+    case J_FINDTAG: {                                       // which spool has this tag ID?
+      HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000);
+      if (!h.begin(smBase() + "/spool?limit=1000")) { r.err = "Spoolman not reachable"; return; }
+      code = h.GET();
+      if (code != 200) { h.end(); r.err = netErr(code, "search"); r.unreachable = code < 0; return; }
+      JsonDocument f; f[0]["id"] = true; f[0]["extra"][TAG_FIELD] = true;
+      DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(f)); h.end();
+      if (e) { r.err = "Spoolman list unreadable"; return; }
+      String want = "\"" + j.str + "\"";
+      for (JsonObject s : d.as<JsonArray>()) if (String((const char*)(s["extra"][TAG_FIELD] | "")) == want) { r.id = s["id"]; break; }
+      r.ok = true;                                          // r.id stays -1 when no spool has it
+      return;
+    }
+    case J_LIST: {                                          // recent spools (mode 0) or matching the selection (mode 1)
+      String qs = "/spool?sort=last_used:desc,id:desc&limit=15";
+      if (j.mode == 1) { qs += "&filament.material=" + urlEnc(j.mat); if (!j.brand.equalsIgnoreCase("Generic")) qs += "&filament.vendor.name=" + urlEnc(j.brand); }
+      HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000);
+      if (!h.begin(smBase() + qs)) { r.err = "Spoolman not reachable"; return; }
+      code = h.GET();
+      if (code != 200) { h.end(); r.err = netErr(code, "list"); r.unreachable = code < 0; return; }
+      JsonDocument f; f[0]["id"] = true; f[0]["remaining_weight"] = true; f[0]["filament"]["material"] = true;
+      f[0]["filament"]["name"] = true; f[0]["filament"]["color_hex"] = true;
+      DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(f)); h.end();
+      if (e) { r.err = "Spoolman list unreadable"; return; }
+      for (int pass = 0; pass < 2; pass++)                  // same colour first when matching
+        for (JsonObject s : d.as<JsonArray>()) {
+          String c = String((const char*)(s["filament"]["color_hex"] | "")); c.replace("#", "");
+          bool same = c.equalsIgnoreCase(j.col);
+          if (j.mode == 1 && (pass == 0) != same) continue;
+          if (j.mode == 0 && pass == 1) continue;
+          r.ids.push_back(s["id"]); r.labels.push_back(spoolEntryLabel(s));
+        }
+      r.ok = true;
+      return;
+    }
+    case J_SETLOC: {
+      JsonDocument q; q["location"] = j.str; String b; serializeJson(q, b);
+      code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
+      r.ok = code == 200; r.location = j.str; if (!r.ok) r.err = netErr(code, "location");
+      return;
+    }
+    case J_ARCHIVE:
+      code = smHttp("PATCH", "/spool/" + String(j.id), "{\"archived\":true}", d);
+      r.ok = code == 200; if (!r.ok) r.err = netErr(code, "archive");
+      return;
+    case J_LISTS: {                                         // vendors (+ empty spool weights) and materials
+      code = smHttp("GET", "/vendor", "", d);
+      if (code != 200) { r.err = netErr(code, "vendors"); r.unreachable = code < 0; return; }
+      for (JsonObject v : d.as<JsonArray>()) { r.vNames.push_back(String((const char*)(v["name"] | ""))); r.vTares.push_back(v["empty_spool_weight"] | 0.0f); }
+      code = smHttp("GET", "/material", "", d);
+      if (code == 200) for (JsonVariant m : d.as<JsonArray>()) r.mats.push_back(m.as<String>());
+      r.ok = true;
       return;
     }
     default: return;
@@ -748,14 +951,33 @@ static void smTask(void*) {
   }
 }
 
-static bool smQueue(JobType t, int id = -1) {
+// offline queue: weights that could not be sent, kept in NVS until Spoolman answers again
+static std::vector<std::pair<int, float>> offQ;
+static void saveOffQ() {
+  JsonDocument d; JsonArray a = d.to<JsonArray>();
+  for (auto& p : offQ) { JsonArray e = a.add<JsonArray>(); e.add(p.first); e.add(p.second); }
+  String s; serializeJson(d, s); prefs.putString("oq", s);
+}
+static void loadOffQ() {
+  offQ.clear(); JsonDocument d;
+  if (!deserializeJson(d, prefs.getString("oq", "[]"))) for (JsonArray e : d.as<JsonArray>()) offQ.push_back({ e[0].as<int>(), e[1].as<float>() });
+}
+static void offQAdd(int id, float g) {
+  for (auto& p : offQ) if (p.first == id) { p.second = g; saveOffQ(); return; }
+  if (offQ.size() >= 20) offQ.erase(offQ.begin());
+  offQ.push_back({ id, g }); saveOffQ();
+}
+
+static String lastTagUid;                 // UID of the last tag read or written
+static bool smQueue(JobType t, int id = -1, const String& str = "", int mode = 0, bool quiet = false) {
   if (!smOn) return false;
-  if (jobPending || resReady) { setStatus("Spoolman busy - try again", 0xFFC040); return false; }
-  if (!wifiUp()) { setStatus("Spoolman: Wi-Fi not connected", 0xFFC040); return false; }
-  job = SmJob(); job.type = t; job.id = id;
+  if (jobPending || resReady) { if (!quiet) setStatus("Spoolman busy - try again", 0xFFC040); return false; }
+  if (!wifiUp()) { if (!quiet) setStatus("Spoolman: Wi-Fi not connected", 0xFFC040); if (t == J_MEASURE && id >= 0 && scaleOk) offQAdd(id, grams); return false; }
+  job = SmJob(); job.type = t; job.id = id; job.str = str; job.mode = mode;
   job.gross = (scaleBus != SB_NONE && scaleOk) ? grams : 0;
   job.tare = smTare > 0 ? smTare : tareFor(selBrand);
   job.mat = selMatName; job.brand = selBrandName; job.col = hex6(selRgb); job.colName = colorName(selRgb);
+  if (t == J_FLUSH) job.pend = offQ;
   jobPending = true; needDraw = true;
   return true;
 }
@@ -769,14 +991,16 @@ static bool updQueue(bool forced) {               // the worker task does the ne
   return true;
 }
 static void installUpdate(const String& ver, const String& url);
+static float smInitial = 0, smRemaining = -1;    // linked spool's full net weight / remaining (from Spoolman)
 
 static void applySpool(const SmResult& r) {
   TagInfo t; t.ok = true; t.mat = r.mat; t.col = r.col; t.brand = r.brand;
   if (t.mat.length() || t.col.length() || t.brand.length()) applyTag(t);
-  selSpool = r.id; smTare = r.tare;
+  selSpool = r.id; smTare = r.tare; smInitial = r.initial; smRemaining = r.remaining;
   dirty = true; lastChange = millis();
 }
 
+static void openSpoolList(const SmResult& r);   // UI (spool picker)
 static void smPoll() {                   // main loop: pick up a finished job
   if (!resReady) return;
   SmResult r = res; resReady = false; needDraw = true;
@@ -787,16 +1011,55 @@ static void smPoll() {                   // main loop: pick up a finished job
     installUpdate(r.newVer, r.binUrl);
     return;
   }
-  if (!r.ok) { smReachable = r.err.indexOf("reachable") < 0 && r.err.indexOf("Wi-Fi") < 0; setStatus(r.err, 0xFF5050, 4000); beep(600, 150); return; }
+  if (r.type == J_MEASURE || r.type == J_FLUSH) for (auto& p : r.failed) offQAdd(p.first, p.second);
+  if (r.type == J_FLUSH) {
+    std::vector<std::pair<int, float>> keep;
+    for (auto& p : offQ) { bool sent = true; for (auto& f : r.failed) if (f.first == p.first) sent = false; if (!sent) keep.push_back(p); }
+    offQ = keep; saveOffQ();
+    if (r.done) setStatus("Sent " + String(r.done) + " saved weight(s) to Spoolman", 0x40E060);
+    smReachable = r.ok; return;
+  }
+  if (!r.ok) {
+    smReachable = !r.unreachable;
+    if (r.type == J_MEASURE && r.unreachable) setStatus("Spoolman offline - weight saved, will send later", 0xFFC040, 5000);
+    else setStatus(r.err, 0xFF5050, 4000);
+    beep(600, 150); return;
+  }
   smReachable = true;
   switch (r.type) {
-    case J_PING: setStatus("Spoolman OK", 0x40E060); break;
-    case J_FETCH: applySpool(r); setStatus("Spool #" + String(r.id) + "  " + selMatName + " " + colorName(selRgb), 0x60C0FF, 4000); beep(2400, 40); break;
+    case J_PING: if (r.forced || !offQ.size()) setStatus("Spoolman OK", 0x40E060); break;
+    case J_FETCH: {
+      applySpool(r);
+      String msg = "Spool #" + String(r.id) + "  " + selMatName + " " + colorName(selRgb);
+      uint32_t col = 0x60C0FF;
+      if (r.mode == 1 && scaleBus != SB_NONE && scaleOk && r.remaining >= 0 && smTare > 0 && grams > smTare + 5) {   // placed: compare
+        float diff = (grams - smTare) - r.remaining;
+        if (fabsf(diff) > cfg.smMismatch) { msg = "Scale " + String((int)roundf(grams - smTare)) + " g vs Spoolman " + String((int)roundf(r.remaining)) + " g - Re-weigh?"; col = 0xFFC040; }
+      }
+      setStatus(msg, col, 5000); beep(2400, 40); break;
+    }
     case J_CREATE: applySpool(r); setStatus("New spool #" + String(r.id) + " in Spoolman", 0x40E060, 4000); beep(2600, 60); break;
     case J_MEASURE:
-      smTare = r.tare > 0 ? r.tare : smTare;
+      smTare = r.tare > 0 ? r.tare : smTare; smRemaining = r.remaining; if (r.initial > 0) smInitial = r.initial;
       setStatus("Spool #" + String(r.id) + (r.remaining >= 0 ? "  " + String((int)roundf(r.remaining)) + " g left" : "  updated"), 0x40E060, 4000);
+      if (cfg.smArchiveBelow > 0 && r.remaining >= 0 && r.remaining < cfg.smArchiveBelow) { pendingArchive = r.id; }
       break;
+    case J_FINDTAG:
+      if (r.id >= 0) { selSpool = r.id; smTare = 0; pendingFetch = r.id; setStatus("Tag belongs to spool #" + String(r.id), 0x60C0FF); }
+      break;
+    case J_SETTAG: break;
+    case J_SETLOC: setStatus("Spool #" + String(r.id) + " -> " + r.location, 0x40E060); break;
+    case J_ARCHIVE: setStatus("Spool #" + String(r.id) + " archived", 0x40E060); if (selSpool == r.id) { selSpool = -1; smTare = 0; dirty = true; lastChange = millis(); } break;
+    case J_LISTS:
+      smVendorName = r.vNames; smVendorTare = r.vTares;
+      if (cfg.smLists) {
+        if (!r.vNames.empty()) { BRANDS.clear(); BRANDS.push_back("Generic"); for (auto& n : r.vNames) if (n.length()) BRANDS.push_back(n); }
+        if (!r.mats.empty()) { MATERIALS.clear();
+          for (auto& m : r.mats) { Material x { m, 0, 0 }; for (auto& c : cfg.mats) if (c.name.equalsIgnoreCase(m)) x = c; MATERIALS.push_back(x); } }
+        resolveSel();
+      }
+      break;
+    case J_LIST: openSpoolList(r); break;
     default: break;
   }
 }
@@ -804,45 +1067,209 @@ static void smPoll() {                   // main loop: pick up a finished job
 static void onTagSpoolId(int id) {        // a tag carried a Spoolman id: link it and pull the details
   if (id < 0) return;
   selSpool = id; smTare = 0;
-  if (smOn && wifiUp()) smQueue(J_FETCH, id);
+  if (smOn && wifiUp()) smQueue(J_FETCH, id, "", 1);
 }
-
-// ---- phone setup (AP mode + small web page)
-static String htmlEsc(const String& v) { String o = v; o.replace("&", "&amp;"); o.replace("\"", "&quot;"); o.replace("<", "&lt;"); return o; }
-static void webRoot() {
-  String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>SpoolDial</title>"
-               "<style>body{font-family:sans-serif;max-width:420px;margin:20px auto;padding:0 12px}label{display:block;margin:14px 0 4px}"
-               "input[type=text],input[type=password]{width:100%;padding:8px;font-size:16px;box-sizing:border-box}"
-               "button{margin-top:18px;padding:10px 18px;font-size:16px}</style><h2>SpoolDial settings</h2><form method=post action=/save>");
-  if (netNote.length()) h += "<p style='background:#eef;padding:8px;border-radius:6px'>" + htmlEsc(netNote) + "</p>";
-  h += "<label>Wi-Fi network</label><select name=ssid id=ssid style='width:100%;padding:8px;font-size:16px'>"
-       "<option value=\"" + htmlEsc(wifiSsid) + "\" selected>" + htmlEsc(wifiSsid) + " (current)</option></select>";
-  h += "<button type=button onclick='scan()' style='margin-top:8px'>Scan for networks</button> <span id=sc></span>";
-  h += "<label>or type a network name</label><input type=text name=ssid2 placeholder='leave empty to use the list'>";
-  h += "<label>Wi-Fi password (leave empty to keep the current one)</label><input type=password name=pass>";
-  h += F("<p style='font-size:13px;color:#555'>Changing network: SpoolDial tries the new one for 20 s. If it connects, "
-         "the old network is forgotten and this page moves to the new address (shown on the Dial, or "
-         "<b>http://spooldial.local</b>). If it fails, SpoolDial goes back to the old network: reload this page "
-         "after about 30 s to see what happened.</p>");
-  h += "<label><input type=checkbox name=sm " + String(smOn ? "checked" : "") + "> Spoolman on</label>";
-  h += "<label>Spoolman address</label><input type=text name=smurl placeholder='http://192.168.0.50:7912' value=\"" + htmlEsc(smUrl) + "\">";
-  h += "<label><input type=checkbox name=batch " + String(batch ? "checked" : "") + "> Batch mode</label>";
-  h += "<label><input type=checkbox name=autoupd " + String(autoUpdate ? "checked" : "") + "> Update automatically (checks daily)</label>";
-  h += "<button type=submit>Save</button></form><p>Wi-Fi: " + String(wifiUp() ? "connected to " + htmlEsc(WiFi.SSID()) + ", " + WiFi.localIP().toString() : "not connected") + "</p>";
-  h += "<p>Firmware v" FW_VERSION " &nbsp; <button type=button onclick=\"fetch('/update',{method:'POST'}).then(r=>r.text()).then(t=>alert(t))\">Check for update now</button></p>";
-  h += F("<script>function scan(){var s=document.getElementById('sc');s.textContent='scanning...';"
-         "fetch('/scan').then(r=>r.json()).then(j=>{if(j.scanning){setTimeout(scan,1200);return;}"
-         "var e=document.getElementById('ssid');var cur=e.options[0].value;"
-         "j.nets.forEach(n=>{if(n.ssid==cur)return;var o=document.createElement('option');o.value=n.ssid;"
-         "o.textContent=n.ssid+'  ('+n.rssi+' dBm'+(n.open?', open':'')+')';e.appendChild(o);});"
-         "s.textContent=j.nets.length+' found';}).catch(()=>{s.textContent='scan failed';});}</script>");
-  web->send(200, "text/html", h);
-}
-static volatile bool webSaved = false;
+// ---------------------------------------------------------------- web page
+static void writeNow(); static void readNow(); static String fmtWeight(); static void applyScreen(); static void applySound();
+static void drawUpd(const String& l1, const String& l2, int pct);
 static String webNewSsid, webNewPass; static volatile bool webWifiChange = false;
-static volatile bool webUpdCheck = false;
-static void webUpdate() { webUpdCheck = true; web->send(200, "text/plain", "Checking - watch the Dial's screen. If an update is found it installs and restarts."); }
+// Served on your network (http://<name>.local or the IP) and on 192.168.4.1 during phone setup.
+// One page, organised in sections; it reads and writes /api/cfg and polls /api/state.
+static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>SpoolDial</title><style>
+body{font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:12px;color:#222}
+h1{font-size:22px;margin:6px 0 10px}details{border:1px solid #ddd;border-radius:10px;margin:8px 0;padding:6px 12px}
+summary{font-weight:600;cursor:pointer;padding:6px 0}label{display:block;margin:10px 0 3px;font-size:14px}
+input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:7px;font-size:15px;box-sizing:border-box}
+input[type=range]{width:100%}button{padding:8px 14px;margin:8px 6px 0 0;font-size:15px;border-radius:8px;border:1px solid #888;background:#f4f4f4}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1}.note{font-size:13px;color:#555}.ok{color:#080}.bad{color:#b00}
+.sw{display:inline-block;width:14px;height:14px;border-radius:7px;border:1px solid #999;vertical-align:middle;margin-right:4px}
+#live{font-size:15px;line-height:1.6}.chk label{display:inline-block;margin:3px 10px 3px 0}</style></head><body>
+<h1 id=title>SpoolDial</h1><div id=msg class=note></div>
+<details open><summary>Live control</summary><div id=live>loading...</div>
+<div class=row><div><label>Type</label><select id=lmat></select></div><div><label>Brand</label><select id=lbrand></select></div></div>
+<div class=row><div><label>Colour</label><select id=lcol></select></div><div><label>Spool #</label><input type=number id=lspool></div></div>
+<button onclick=setSel()>Apply</button><button onclick="act('read')">Read tag</button><button onclick="act('write')">Write tag</button>
+<div id=smbtn><button onclick="act('reweigh')">Re-weigh to Spoolman</button><button onclick="act('newspool')">New spool</button>
+<button onclick="if(confirm('Archive this spool?'))act('archive')">Archive</button>
+<div class=row><select id=lloc></select><button onclick="act('loc&v='+encodeURIComponent(lloc.value))">Set location</button></div></div></details>
+<details><summary>Wi-Fi</summary><p id=wnote class=note></p><label>Network</label><select id=wssid></select>
+<button onclick=scan()>Scan</button><span id=sc class=note></span><label>or type a network name</label><input type=text id=wssid2>
+<label>Password (empty = keep current)</label><input type=password id=wpass><button onclick=wifiSave()>Switch network</button>
+<p class=note>SpoolDial tries the new network for 20 s. If it connects, the old one is forgotten; if not, it goes back.
+The page then moves to the new address (on the Dial's screen, or http://NAME.local).</p></details>
+<div id=sections></div>
+<details><summary>Lists</summary>
+<label>Materials: name, min temp, max temp (one per line)</label><textarea id=lmats rows=8></textarea>
+<label>Brands: name, empty spool weight in g (one per line)</label><textarea id=lbrands rows=8></textarea>
+<label>Built-in colours (untick to hide)</label><div id=lhide class=chk></div>
+<label>Your colours: HEX, name (one per line)</label><textarea id=lcust rows=3 placeholder="FF8800, Safety orange"></textarea>
+<label>Spool locations (one per line)</label><textarea id=llocs rows=4></textarea><button onclick=saveLists()>Save lists</button></details>
+<details><summary>Scale calibration</summary><p class=note>1. Empty the cradle and press Zero. 2. Put a known weight on it, enter it, press Calibrate.</p>
+<div class=row><button onclick="act('zero')">Zero</button><input type=number id=known placeholder="known weight, g"><button onclick="act('cal&g='+known.value)">Calibrate</button></div></details>
+<details><summary>Updates &amp; maintenance</summary><p id=fw class=note></p>
+<button onclick="act('update')">Check for update now</button>
+<label>Install a firmware file (SpoolDial.bin)</label><input type=file id=fwf accept=.bin><button onclick=upFw()>Install</button><span id=fwp class=note></span>
+<label>Settings backup (passwords are not included)</label><button onclick="location='/backup'">Download backup</button>
+<input type=file id=rsf accept=.json><button onclick=restore()>Restore from file</button>
+<p><button onclick="if(confirm('Restart SpoolDial?'))act('restart')">Restart</button>
+<button onclick="if(confirm('Erase ALL settings, including Wi-Fi?'))act('factory')">Factory reset</button></p></details>
+<script>
+const $=id=>document.getElementById(id);let C={},S={};
+const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimAfter","Dim after (seconds, 0 = never)","num"],
+["screen.dimLevel","Dimmed brightness","range",0,255],["screen.offAfter","Screen off after (seconds, 0 = never)","num"],["screen.rot180","Rotate the screen 180°","bool"]]],
+["Sound",[["sound.on","Sound","bool"],["sound.vol","Volume","range",0,255],["sound.dial","Dial clicks","bool"],["sound.touch","Touch sounds","bool"],["sound.tag","Tag sounds","bool"]]],
+["Device",[["name","Device name (also sets NAME.local and the phone-setup network)","text"]]],
+["Defaults",[["defaults.useAtStart","Start with these (otherwise the last used)","bool"],["defaults.mat","Default type","text"],
+["defaults.brand","Default brand","text"],["defaults.color","Default colour (hex)","text"],["defaults.readReplaces","Reading a tag replaces the selection (off = only shows it)","bool"]]],
+["Tags",[["tags.autoRead","Read tags automatically when placed","bool"],["tags.weight","Write remaining weight","bool"],["tags.spool","Write Spoolman spool #","bool"],
+["tags.temps","Write print temperatures","bool"],["tags.protect","Protect written tags (press WRITE twice to overwrite)","bool"],["tags.batch","Batch mode","bool"]]],
+["Scale",[["scale.unit","Units","sel",["grams","kg","% left"]],["scale.fullNet","Full spool net weight, g (for %)","num"]]],
+["Spoolman",[["spoolman.on","Spoolman on","bool"],["spoolman.url","Address, e.g. http://192.168.0.50:7912","text"],["spoolman.autoSend","Send the weight on every tag write","bool"],
+["spoolman.location","Location for new spools","text"],["spoolman.archivedNew","Create new spools as archived","bool"],["spoolman.tagField","Store each tag's ID on its spool","bool"],
+["spoolman.mismatch","Flag weight differences above (g)","num"],["spoolman.archiveBelow","Archive automatically below (g, 0 = off)","num"],
+["spoolman.lists","Use Spoolman's brands and materials","bool"],["spoolman.tares","Use Spoolman's empty-spool weights","bool"]]],
+["Security",[["webPass","Password for this page (user: admin; empty = none)","pass"],["apPass","Phone-setup Wi-Fi password (8+ characters)","pass"]]],
+["Updates",[["autoUpdate","Update automatically (checks daily)","bool"]]]];
+const g=(o,k)=>k.split('.').reduce((a,b)=>a&&a[b],o);
+function s(o,k,v){const p=k.split('.');let a=o;for(let i=0;i<p.length-1;i++)a=a[p[i]]=a[p[i]]||{};a[p[p.length-1]]=v}
+function msg(t,ok){$('msg').innerHTML='<span class='+(ok?'ok':'bad')+'>'+t+'</span>';setTimeout(()=>$('msg').innerHTML='',6000)}
+async function j(u,o){const r=await fetch(u,o);const t=await r.text();try{return JSON.parse(t)}catch(e){return{msg:t}}}
+function build(){let h='';SEC.forEach((x,si)=>{h+='<details><summary>'+x[0]+'</summary>';x[1].forEach(f=>{const id='f_'+f[0];const v=g(C,f[0]);
+if(f[2]=='bool')h+='<label><input type=checkbox id="'+id+'" '+(v?'checked':'')+'> '+f[1]+'</label>';
+else if(f[2]=='range')h+='<label>'+f[1]+' <span id="'+id+'_v">'+v+'</span></label><input type=range min='+f[3]+' max='+f[4]+' id="'+id+'" value="'+v+'" oninput="'+id.replace(/\./g,'\\.')+'_v.textContent=this.value">';
+else if(f[2]=='sel')h+='<label>'+f[1]+'</label><select id="'+id+'">'+f[3].map((o,i)=>'<option value='+i+(v==i?' selected':'')+'>'+o+'</option>').join('')+'</select>';
+else h+='<label>'+f[1]+'</label><input type='+(f[2]=='num'?'number':f[2]=='pass'?'password':'text')+' id="'+id+'" value="'+(f[2]=='pass'?'':(v??''))+'"'+(f[2]=='pass'?' placeholder="(unchanged)"':'')+'>'});
+h+='<button onclick="saveSec('+si+')">Save</button></details>'});$('sections').innerHTML=h}
+async function saveSec(si){const o={};SEC[si][1].forEach(f=>{const e=document.getElementById('f_'+f[0]);let v=f[2]=='bool'?e.checked:e.value;
+if(f[2]=='num'||f[2]=='range'||f[2]=='sel')v=Number(v);if(f[2]=='pass'&&!v)return;s(o,f[0],v)});
+const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Saved',!r.err);load()}
+function fillLists(){$('lmats').value=C.materials.map(m=>m.name+', '+m.tmin+', '+m.tmax).join('\n');
+$('lbrands').value=C.brands.map(b=>b.name+', '+b.spool_g).join('\n');$('lcust').value=C.customColors.map(c=>c.hex+', '+c.name).join('\n');
+$('llocs').value=C.locations.join('\n');$('lhide').innerHTML=C.builtinColors.map(c=>'<label><input type=checkbox data-h="'+c.hex+'" '+(C.hiddenColors.includes(c.hex)?'':'checked')+'><span class=sw style="background:#'+c.hex+'"></span>'+c.name+'</label>').join('')}
+async function saveLists(){const L=t=>$(t).value.split('\n').map(x=>x.trim()).filter(x=>x);const o={
+materials:L('lmats').map(l=>{const p=l.split(',');return{name:p[0].trim(),tmin:+(p[1]||0),tmax:+(p[2]||0)}}),
+brands:L('lbrands').map(l=>{const p=l.split(',');return{name:p[0].trim(),spool_g:+(p[1]||0)}}),
+customColors:L('lcust').map(l=>{const p=l.split(',');return{hex:p[0].trim().replace('#',''),name:(p[1]||'').trim()}}),
+locations:L('llocs'),hiddenColors:[...document.querySelectorAll('#lhide input')].filter(e=>!e.checked).map(e=>e.dataset.h)};
+const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Lists saved',!r.err);load()}
+async function load(){C=await j('/api/cfg');$('title').textContent=C.name;document.title=C.name;build();fillLists();
+$('fw').textContent='Firmware v'+C.fw;const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
+$('wssid').innerHTML='<option value="'+w.ssid+'">'+w.ssid+' (current)</option>';
+$('lloc').innerHTML=C.locations.map(l=>'<option>'+l+'</option>').join('');state()}
+async function state(){S=await j('/api/state');const sel=(id,arr,cur)=>{const e=$(id);if(document.activeElement==e)return;e.innerHTML=arr.map(x=>'<option'+(x==cur?' selected':'')+'>'+x+'</option>').join('')};
+sel('lmat',S.mats,S.mat);sel('lbrand',S.brands,S.brand);const lc=$('lcol');if(document.activeElement!=lc)lc.innerHTML=S.colors.map(c=>'<option value="'+c.hex+'"'+(c.hex==S.color?' selected':'')+'>'+c.name+'</option>').join('')+(S.colors.some(c=>c.hex==S.color)?'':'<option selected value="'+S.color+'">#'+S.color+'</option>');
+if(document.activeElement!=$('lspool'))$('lspool').value=S.spool>=0?S.spool:'';$('smbtn').style.display=S.smOn?'':'none';
+$('live').innerHTML='<span class=sw style="background:#'+S.color+'"></span><b>'+S.mat+'</b> · '+S.brand+' · '+S.colorName+(S.spool>=0?' · spool #'+S.spool:'')+
+'<br>Tag: '+(S.tag?'<span class=ok>on reader ('+S.tag+')</span>':'none')+(S.scale?' &nbsp; Scale: <b>'+S.weight+'</b>':'')+
+(S.smOn?' &nbsp; Spoolman: '+(S.smOk?'<span class=ok>OK</span>':'<span class=bad>offline</span>')+(S.queued?' ('+S.queued+' queued)':''):'')+(S.status?'<br><i>'+S.status+'</i>':'')}
+async function setSel(){const r=await j('/api/do?a=sel&mat='+encodeURIComponent(lmat.value)+'&brand='+encodeURIComponent(lbrand.value)+'&color='+lcol.value+'&spool='+(lspool.value||-1),{method:'POST'});msg(r.msg,!r.err);state()}
+async function act(a){const r=await j('/api/do?a='+a,{method:'POST'});msg(r.msg,!r.err);setTimeout(state,800)}
+function scan(){$('sc').textContent=' scanning...';fetch('/scan').then(r=>r.json()).then(x=>{if(x.scanning){setTimeout(scan,1200);return}
+const e=$('wssid');x.nets.forEach(n=>{const o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)';e.appendChild(o)});$('sc').textContent=' '+x.nets.length+' found'})}
+async function wifiSave(){const ss=$('wssid2').value.trim()||$('wssid').value;const r=await j('/api/wifi',{method:'POST',body:JSON.stringify({ssid:ss,pass:$('wpass').value})});msg(r.msg,!r.err)}
+async function upFw(){const f=$('fwf').files[0];if(!f)return;const d=new FormData();d.append('f',f);$('fwp').textContent=' uploading...';
+const r=await j('/fw',{method:'POST',body:d});$('fwp').textContent=' '+(r.msg||'')}
+async function restore(){const f=$('rsf').files[0];if(!f)return;const t=await f.text();const r=await j('/restore',{method:'POST',body:t});msg(r.msg,!r.err);load()}
+load();setInterval(state,2000);
+</script></body></html>)HTML";
+
+static bool webAuth() {
+  if (!cfg.webPass.length() || apMode && WiFi.softAPgetStationNum() && web->client().localIP() == WiFi.softAPIP()) return true;
+  if (web->authenticate("admin", cfg.webPass.c_str())) return true;
+  web->requestAuthentication(BASIC_AUTH, "SpoolDial"); return false;
+}
+#define AUTH if (!webAuth()) return
+static void sendJson(JsonDocument& d) { String s; serializeJson(d, s); web->send(200, "application/json", s); }
+static void sendMsg(const String& m, bool err = false) { JsonDocument d; d["msg"] = m; if (err) d["err"] = true; sendJson(d); }
+
+static void webRoot() { AUTH; web->send_P(200, "text/html", PAGE); }
+static void webCfgGet() {
+  AUTH; JsonDocument d; cfgToJson(d, false);
+  JsonArray b = d["builtinColors"].to<JsonArray>();
+  for (int i = 0; i < N_BUILTIN_SW; i++) { JsonObject o = b.add<JsonObject>(); o["hex"] = hex6(BUILTIN_SW[i].rgb); o["name"] = BUILTIN_SW[i].name; }
+  JsonObject w = d["wifi"].to<JsonObject>(); w["ssid"] = wifiUp() ? WiFi.SSID() : wifiSsid;
+  w["ip"] = wifiUp() ? WiFi.localIP().toString() : ""; w["note"] = netNote;
+  sendJson(d);
+}
+static void applyCfgChange() { buildLists(); if (cfg.smLists) smQueue(J_LISTS, -1, "", 0, true); resolveSel(); applyScreen(); applySound(); saveCfg(); needDraw = true; }
+static void webCfgPost() {
+  AUTH; JsonDocument d;
+  if (deserializeJson(d, web->arg("plain"))) { sendMsg("Bad data", true); return; }
+  cfgFromJson(d.as<JsonVariantConst>()); applyCfgChange();
+  sendMsg("Saved");
+}
+static void webState() {
+  AUTH; JsonDocument d;
+  d["mat"] = selMatName; d["brand"] = selBrandName; d["color"] = hex6(selRgb); d["colorName"] = colorName(selRgb); d["spool"] = selSpool;
+  ReaderState* p = presentReader(); d["tag"] = p ? p->uid : String("");
+  d["scale"] = scaleBus != SB_NONE; d["weight"] = fmtWeight(); d["grams"] = grams;
+  d["smOn"] = smOn; d["smOk"] = smReachable; d["queued"] = (int)offQ.size(); d["batch"] = cfg.batch;
+  d["status"] = millis() < statusUntil ? statusText : String("");
+  JsonArray m = d["mats"].to<JsonArray>(); for (auto& x : MATERIALS) m.add(x.name);
+  JsonArray b = d["brands"].to<JsonArray>(); for (auto& x : BRANDS) b.add(x);
+  JsonArray c = d["colors"].to<JsonArray>();
+  for (auto& x : SWATCHES) { JsonObject o = c.add<JsonObject>(); o["hex"] = hex6(x.rgb); o["name"] = x.name; }
+  sendJson(d);
+}
+static volatile bool webRestart = false, webFactory = false;
+static void webDo() {
+  AUTH; String a = web->arg("a");
+  if (a == "write") { writeNow(); sendMsg(statusText); }
+  else if (a == "read") { readNow(); sendMsg(statusText); }
+  else if (a == "zero") { zeroScale(); sendMsg("Scale zeroed"); }
+  else if (a == "cal") {
+    float k = web->arg("g").toFloat();
+    if (k <= 0 || gramsRaw <= 1) { sendMsg("Put the known weight on first, then enter it", true); return; }
+    cfg.cal = k / gramsRaw; saveCfg(); sendMsg("Calibrated: factor " + String(cfg.cal, 4));
+  }
+  else if (a == "sel") {
+    String m = web->arg("mat"), b = web->arg("brand"), c = web->arg("color"); int sp = web->arg("spool").toInt();
+    if (m.length()) selMatName = m; if (b.length()) selBrandName = b; if (c.length() == 6) selRgb = hexToRgb(c);
+    if (sp != selSpool) { selSpool = sp; smTare = 0; if (sp >= 0) smQueue(J_FETCH, sp, "", 0, true); }
+    resolveSel(); dirty = true; lastChange = millis(); needDraw = true; sendMsg("Selection set on the Dial");
+  }
+  else if (a == "reweigh") { if (selSpool < 0) sendMsg("Link a spool first", true); else { smQueue(J_MEASURE, selSpool); sendMsg("Sending weight to Spoolman"); } }
+  else if (a == "newspool") { smQueue(J_CREATE, -1, lastTagUid); sendMsg("Creating spool in Spoolman"); }
+  else if (a == "archive") { if (selSpool < 0) sendMsg("No spool linked", true); else { smQueue(J_ARCHIVE, selSpool); sendMsg("Archiving spool #" + String(selSpool)); } }
+  else if (a == "loc") { if (selSpool < 0) sendMsg("No spool linked", true); else { smQueue(J_SETLOC, selSpool, web->arg("v")); sendMsg("Setting location"); } }
+  else if (a == "update") { updQueue(true); sendMsg("Checking - watch the Dial. If an update is found it installs and restarts."); }
+  else if (a == "restart") { sendMsg("Restarting"); webRestart = true; }
+  else if (a == "factory") { sendMsg("Erasing settings and restarting"); webFactory = true; }
+  else sendMsg("Unknown action", true);
+}
+static void webWifi() {
+  AUTH; JsonDocument d;
+  if (deserializeJson(d, web->arg("plain"))) { sendMsg("Bad data", true); return; }
+  String ss = d["ssid"] | ""; String pw = d["pass"] | ""; ss.trim();
+  if (!ss.length()) { sendMsg("No network given", true); return; }
+  webNewSsid = ss; webNewPass = pw; webWifiChange = true;
+  sendMsg("Trying " + ss + " for 20 s - this page will disconnect. If it fails, SpoolDial returns to " + wifiSsid + ".");
+}
+static void webBackup() {
+  AUTH; JsonDocument d; cfgToJson(d, false); d["backup"] = "SpoolDial settings";
+  String s; serializeJsonPretty(d, s);
+  web->sendHeader("Content-Disposition", "attachment; filename=\"" + cfg.name + "-settings.json\"");
+  web->send(200, "application/json", s);
+}
+static void webRestore() {
+  AUTH; JsonDocument d;
+  if (deserializeJson(d, web->arg("plain")) || d["backup"].isNull()) { sendMsg("Not a SpoolDial backup file", true); return; }
+  d.remove("webPass"); d.remove("apPass");               // passwords stay as they are
+  cfgFromJson(d.as<JsonVariantConst>()); applyCfgChange();
+  sendMsg("Settings restored");
+}
+static String fwMsg;
+static void webFwDone() { AUTH; bool ok = !Update.hasError(); sendMsg(ok ? "Installed - restarting" : "Install failed: " + fwMsg, !ok); if (ok) webRestart = true; }
+static void webFwUpload() {
+  if (cfg.webPass.length() && !web->authenticate("admin", cfg.webPass.c_str())) return;
+  HTTPUpload& u = web->upload();
+  if (u.status == UPLOAD_FILE_START) { fwMsg = ""; drawUpd("Installing firmware", "from the web page", 0); if (!Update.begin(UPDATE_SIZE_UNKNOWN)) fwMsg = Update.errorString(); }
+  else if (u.status == UPLOAD_FILE_WRITE) { if (Update.write(u.buf, u.currentSize) != u.currentSize) fwMsg = Update.errorString(); }
+  else if (u.status == UPLOAD_FILE_END) { if (!Update.end(true)) fwMsg = Update.errorString(); else drawUpd("Installed", "restarting...", 100); }
+}
 static void webScan() {
+  AUTH;
   int k = WiFi.scanComplete();
   if (k == WIFI_SCAN_RUNNING) { web->send(200, "application/json", "{\"scanning\":true}"); return; }
   if (k < 0) { WiFi.scanNetworks(true); web->send(200, "application/json", "{\"scanning\":true}"); return; }
@@ -850,61 +1277,83 @@ static void webScan() {
   for (int i = 0; i < k && i < 20; i++) {
     if (!WiFi.SSID(i).length()) continue;
     JsonObject o = a.add<JsonObject>(); o["ssid"] = WiFi.SSID(i); o["rssi"] = WiFi.RSSI(i);
-    o["open"] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
   }
-  WiFi.scanDelete();
-  String out; serializeJson(d, out); web->send(200, "application/json", out);
+  WiFi.scanDelete(); sendJson(d);
 }
-static void webSave() {
-  smOn = web->hasArg("sm"); batch = web->hasArg("batch"); autoUpdate = web->hasArg("autoupd");
-  String ns = web->arg("ssid2"); ns.trim(); if (!ns.length()) { ns = web->arg("ssid"); ns.trim(); }
-  String np = web->arg("pass");
-  if (ns.length() && (ns != wifiSsid || np.length())) { webNewSsid = ns; webNewPass = np; webWifiChange = true; }
-  smUrl = web->arg("smurl"); smUrl.trim();
-  saveNet(); saveSel();
-  web->send(200, "text/html", F("<meta name=viewport content='width=device-width'><p>Saved. SpoolDial is joining your Wi-Fi."
-                               "</p><p><a href=/>Back</a></p>"));
-  webSaved = true;
+static String hostName() {                // "SpoolDial-Garage" -> garage, anything else -> lower-case name
+  String n = cfg.name; n.toLowerCase();
+  if (n.startsWith("spooldial-") && n.length() > 10) n = n.substring(10);
+  String o; for (char c : n) o += isalnum((unsigned char)c) ? c : '-';
+  while (o.startsWith("-")) o.remove(0, 1); while (o.endsWith("-")) o.remove(o.length() - 1);
+  return o.length() ? o : String("spooldial");
 }
-// The settings page is served all the time: on your network at the Dial's IP (or
-// http://spooldial.local), and on 192.168.4.1 while phone setup is running.
 static void webStart() {
   if (web) return;
   web = new WebServer(80);
-  web->on("/", HTTP_GET, webRoot); web->on("/save", HTTP_POST, webSave); web->on("/scan", HTTP_GET, webScan); web->on("/update", HTTP_POST, webUpdate);
+  web->on("/", HTTP_GET, webRoot);
+  web->on("/api/cfg", HTTP_GET, webCfgGet); web->on("/api/cfg", HTTP_POST, webCfgPost);
+  web->on("/api/state", HTTP_GET, webState); web->on("/api/do", HTTP_POST, webDo); web->on("/api/wifi", HTTP_POST, webWifi);
+  web->on("/scan", HTTP_GET, webScan); web->on("/backup", HTTP_GET, webBackup); web->on("/restore", HTTP_POST, webRestore);
+  web->on("/fw", HTTP_POST, webFwDone, webFwUpload);
   web->onNotFound([]() { web->sendHeader("Location", "/"); web->send(302, "text/plain", ""); });
   web->begin();
 }
 static void apStart() {
-  uint8_t m[6]; WiFi.macAddress(m);
-  char n[24]; snprintf(n, sizeof n, "SpoolDial-%02X%02X", m[4], m[5]); apName = n;
+  apName = cfg.name;
+  if (cfg.name == "SpoolDial") { uint8_t m[6]; WiFi.macAddress(m); char n[24]; snprintf(n, sizeof n, "SpoolDial-%02X%02X", m[4], m[5]); apName = n; }
   apMode = true; netApply();
-  WiFi.softAP(apName.c_str(), AP_PASS);
+  WiFi.softAP(apName.c_str(), cfg.apPass.length() >= 8 ? cfg.apPass.c_str() : "spooldial");
   webStart();
 }
 static void apStop() {
   WiFi.softAPdisconnect(true);
   apMode = false; netApply();
 }
-
 // ---------------------------------------------------------------- UI
-// Home: big rows (Type, Brand, Colour, and Spool # when Spoolman is on) + WRITE TAG.
-// Turn the dial or tap to highlight, press the dial or tap the highlighted row to open it.
+// Home: big rows (Type, Brand, Colour, and Spool when Spoolman is on), READ / WRITE, BATCH.
+// Turn the dial or tap to highlight, press the dial or tap the highlighted item to open it.
 // Lists: turn or tap to move, press or tap the middle to choose. Hold the dial = back.
 // Hold the dial on the home screen = Settings.
-enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_TEXT, UI_SCAN, UI_AP };
+enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_SETGRP, UI_TEXT, UI_SCAN, UI_AP,
+              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM };
 static UiMode ui = UI_HOME;
 static int homeCur = 0;
 static int pickCursor = 0;
 static int colorPrev = -1;                 // colour bead last drawn (-1 = full redraw needed)
 static uint32_t lastInput = 0;
 static long encLast = 0;
+static bool screenAsleep = false, screenDim = false;
 
 static const uint16_t C_ROW = 0x18E3, C_HI = 0x1A7F, C_DIM = 0x8410;
 
 static void textFit(const String& s, int maxw, const lgfx::IFont* big, const lgfx::IFont* small) {
   canvas.setFont(big);
   if (canvas.textWidth(s) > maxw) canvas.setFont(small);
+}
+
+// ---- sounds (Settings > Sound)
+static void sndUi(int f, int ms) { if (cfg.sound && cfg.clkTouch) M5Dial.Speaker.tone(f, ms); }
+static void sndTick() { if (cfg.sound && cfg.clkDial) M5Dial.Speaker.tone(6000, 6); }
+static void applySound() { M5Dial.Speaker.setVolume(cfg.vol); }
+static void applyScreen() {
+  M5Dial.Display.setRotation(cfg.rot180 ? 2 : 0);
+  M5Dial.Display.setBrightness(cfg.bright); screenDim = screenAsleep = false;
+  colorPrev = -1; needDraw = true;
+}
+
+// ---- weight in the chosen unit
+static String fmtWeight() {
+  if (scaleBus == SB_NONE) return "";
+  if (!scaleOk) return "scale ?";
+  float t = selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand);
+  float net = t > 0 ? max(0.0f, grams - t) : grams;
+  char b[32];
+  if (cfg.unit == 2 && t > 0) {
+    float full = selSpool >= 0 && smInitial > 0 ? smInitial : cfg.fullNet;
+    snprintf(b, sizeof b, "%d %% left", (int)roundf(100.0f * net / max(1.0f, full)));
+  } else if (cfg.unit == 1) snprintf(b, sizeof b, t > 0 ? "%.2f kg left" : "%.2f kg", net / 1000.0f);
+  else snprintf(b, sizeof b, t > 0 ? "%d g left" : "%d g", (int)roundf(net));
+  return b;
 }
 
 // ---- home layout (3 or 4 rows)
@@ -916,14 +1365,12 @@ static void rowGeom(int i, int& x, int& y, int& w, int& h) {
 static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = READ, 1 = WRITE
   y = nRows() == 4 ? 194 : 192; h = 28; w = 62; x = k == 0 ? 56 : 122;
 }
-
 static void drawNetBadge() {
-  if (wifiOn) canvas.fillCircle(170, 23, 4, wifiUp() ? TFT_GREENYELLOW : TFT_ORANGE);
+  canvas.fillCircle(170, 23, 4, wifiUp() ? TFT_GREENYELLOW : TFT_ORANGE);
   if (smOn) { canvas.setFont(&fonts::Font0); canvas.setTextDatum(middle_left);
-    canvas.setTextColor(smBusy() ? TFT_CYAN : (smReachable ? TFT_GREENYELLOW : C_DIM)); canvas.drawString("SM", 177, 23);
+    canvas.setTextColor(smBusy() ? TFT_CYAN : (smReachable ? (offQ.empty() ? TFT_GREENYELLOW : TFT_ORANGE) : C_DIM)); canvas.drawString("SM", 177, 23);
     canvas.setTextDatum(middle_center); }
 }
-
 static String spoolLabel() { return smBusy() ? String("...") : selSpool >= 0 ? "#" + String(selSpool) : String("none"); }
 
 static void drawHome() {
@@ -943,17 +1390,10 @@ static void drawHome() {
   if (millis() < statusUntil) {
     canvas.setTextColor(c565(statusColor)); canvas.setFont(&fonts::Font2);
     canvas.drawString(statusText, 120, 44);
-  } else {                                               // tag status + weight
+  } else {
     String line = p ? "TAG READY" : "PLACE TAG";
-    uint16_t col = p ? TFT_GREENYELLOW : C_DIM;
-    if (scaleBus != SB_NONE) {
-      float t = selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand); char b[40];
-      if (!scaleOk) snprintf(b, sizeof b, "scale ?");
-      else if (t > 0) snprintf(b, sizeof b, "%d g left", (int)roundf(max(0.0f, grams - t)));
-      else snprintf(b, sizeof b, "%d g", (int)roundf(grams));
-      line += "  -  "; line += b;
-    }
-    canvas.setFont(&fonts::Font2); canvas.setTextColor(col); canvas.drawString(line, 120, 44);
+    String w = fmtWeight(); if (w.length()) line += "  -  " + w;
+    canvas.setFont(&fonts::Font2); canvas.setTextColor(p ? TFT_GREENYELLOW : C_DIM); canvas.drawString(line, 120, 44);
   }
   const char* lab[4] = { "TYPE", "BRAND", "COLOR", "SPOOL" };
   for (int i = 0; i < nRows(); i++) {
@@ -990,7 +1430,6 @@ static void drawHome() {
   if (millis() < flashUntil) for (int k = 0; k < 3; k++) canvas.drawCircle(120, 120, 118 - k, c565(flashColor));
   canvas.pushSprite(0, 0);
 }
-
 static int homeHit(int tx, int ty) {
   for (int i = 0; i < nRows(); i++) {
     int x, y, w, h; rowGeom(i, x, y, w, h);
@@ -1003,94 +1442,146 @@ static int homeHit(int tx, int ty) {
   return -1;
 }
 
-// ---- generic vertical carousel (type, brand, settings, text entry, Wi-Fi scan)
+// ---- settings model: groups of items
+enum ItemKind { K_TOGGLE, K_NUM, K_ACTION, K_INFO, K_CHOICE };
+struct Item { const char* name; ItemKind kind; };
+enum Group { G_WIFI, G_SPOOLMAN, G_SCREEN, G_SOUND, G_TAGS, G_SCALE, G_UPDATES, G_DEVICE, G_COUNT };
+static const char* GROUP_NAMES[G_COUNT] = { "Wi-Fi", "Spoolman", "Screen", "Sound", "Tags", "Scale", "Updates", "Device" };
+static const Item G_ITEMS[G_COUNT][8] = {
+  { {"Network", K_ACTION}, {"Password", K_ACTION}, {"Status", K_INFO}, {"Web page", K_INFO}, {"Phone setup", K_ACTION} },
+  { {"Spoolman", K_TOGGLE}, {"Address", K_ACTION}, {"Test connection", K_ACTION}, {"Send weight on write", K_TOGGLE},
+    {"Use Spoolman lists", K_TOGGLE}, {"Use Spoolman weights", K_TOGGLE}, {"Queued weights", K_INFO} },
+  { {"Brightness", K_NUM}, {"Dim after", K_NUM}, {"Dimmed level", K_NUM}, {"Screen off after", K_NUM}, {"Rotate 180", K_TOGGLE} },
+  { {"Sound", K_TOGGLE}, {"Volume", K_NUM}, {"Dial clicks", K_TOGGLE}, {"Touch sounds", K_TOGGLE}, {"Tag sounds", K_TOGGLE} },
+  { {"Auto-read tags", K_TOGGLE}, {"Reading replaces selection", K_TOGGLE}, {"Write weight", K_TOGGLE},
+    {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE} },
+  { {"Units", K_CHOICE}, {"Zero scale", K_ACTION}, {"Full spool (g)", K_NUM}, {"Calibrate", K_INFO} },
+  { {"Auto update", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
+  { {"Name", K_ACTION}, {"Lists, backup, security", K_INFO}, {"Restart", K_ACTION}, {"Factory reset", K_ACTION} },
+};
+static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 7, 4, 3, 4 };
+static int curGroup = 0;
+static String hostName();
+
+static String onOff(bool b) { return b ? "On" : "Off"; }
+static String secs(int s) { return s <= 0 ? String("never") : s < 120 ? String(s) + " s" : String(s / 60) + " min"; }
+static String itemValue(int g, int i) {
+  switch (g) {
+    case G_WIFI: switch (i) {
+      case 0: return wifiTrying ? "trying " + trySsid : (wifiSsid.length() ? wifiSsid : "not set");
+      case 1: return wifiPass.length() ? "set" : "not set";
+      case 2: return wifiUp() ? WiFi.localIP().toString() : "connecting...";
+      case 3: return "http://" + hostName() + ".local";
+      case 4: return "start"; } break;
+    case G_SPOOLMAN: switch (i) {
+      case 0: return onOff(smOn); case 1: { String u = smUrl; u.replace("http://", ""); return u.length() ? u : "not set"; }
+      case 2: return smBusy() ? "testing..." : smReachable ? "reachable" : "tap to test";
+      case 3: return onOff(cfg.smAutoSend); case 4: return onOff(cfg.smLists); case 5: return onOff(cfg.smTares);
+      case 6: return String(offQ.size()); } break;
+    case G_SCREEN: switch (i) {
+      case 0: return String(cfg.bright); case 1: return secs(cfg.dimAfter); case 2: return String(cfg.dimLevel);
+      case 3: return secs(cfg.offAfter); case 4: return onOff(cfg.rot180); } break;
+    case G_SOUND: switch (i) {
+      case 0: return onOff(cfg.sound); case 1: return String(cfg.vol); case 2: return onOff(cfg.clkDial);
+      case 3: return onOff(cfg.clkTouch); case 4: return onOff(cfg.sndTag); } break;
+    case G_TAGS: switch (i) {
+      case 0: return onOff(cfg.autoRead); case 1: return cfg.readReplace ? "Yes" : "Only show";
+      case 2: return onOff(cfg.wWeight); case 3: return onOff(cfg.wSpool); case 4: return onOff(cfg.wTemps);
+      case 5: return onOff(cfg.protect); case 6: return onOff(cfg.batch); } break;
+    case G_SCALE: switch (i) {
+      case 0: return cfg.unit == 0 ? "grams" : cfg.unit == 1 ? "kg" : "% left";
+      case 1: return "tap to zero"; case 2: return String(cfg.fullNet); case 3: return "on the web page"; } break;
+    case G_UPDATES: switch (i) { case 0: return cfg.autoUpdate ? "Daily" : "Off"; case 1: return "tap to check"; case 2: return "v" FW_VERSION; } break;
+    case G_DEVICE: switch (i) { case 0: return cfg.name; case 1: return "on the web page"; case 2: return ""; case 3: return "erases all settings"; } break;
+  }
+  return "";
+}
+// numeric items: pointer, min, max, step
+static bool numItem(int g, int i, int*& v, int& lo, int& hi, int& st) {
+  if (g == G_SCREEN && i == 0) { v = &cfg.bright; lo = 10; hi = 255; st = 5; return true; }
+  if (g == G_SCREEN && i == 1) { v = &cfg.dimAfter; lo = 0; hi = 1800; st = 15; return true; }
+  if (g == G_SCREEN && i == 2) { v = &cfg.dimLevel; lo = 0; hi = 255; st = 5; return true; }
+  if (g == G_SCREEN && i == 3) { v = &cfg.offAfter; lo = 0; hi = 7200; st = 60; return true; }
+  if (g == G_SOUND && i == 1) { v = &cfg.vol; lo = 0; hi = 255; st = 8; return true; }
+  if (g == G_SCALE && i == 2) { v = &cfg.fullNet; lo = 100; hi = 5000; st = 50; return true; }
+  return false;
+}
+
+// ---- generic vertical list (type, brand, settings, Wi-Fi scan, spool menu, spool/location lists)
 static const int MAX_SCAN = 15;
 static String scanSsid[MAX_SCAN]; static int scanN = -1;     // -1 = scanning
-enum TextTarget { T_PASS, T_SMURL, T_SSID, T_SPOOL };
+enum TextTarget { T_PASS, T_SMURL, T_SSID, T_SPOOL, T_NAME };
 static TextTarget textTarget = T_PASS;
 static String textBuf;
 static const char* TXT_SYMS = ".-_:/@!#$%&*+=?";
-static const char* NUM_TOK[] = { "OK", "DEL", "NEW", "NONE" };
-
-enum SetItem { S_NET, S_PASS, S_SM, S_SMURL, S_SMTEST, S_AP, S_BATCH, S_AUTOUPD, S_UPDNOW, S_STATUS, S_VER, S_BACK, S_COUNT };
+enum SpoolAct { SA_NUMBER, SA_RECENT, SA_MATCH, SA_REWEIGH, SA_LOCATION, SA_ARCHIVE, SA_NEW, SA_UNLINK, SA_COUNT };
+static const char* SPOOL_ACTS[SA_COUNT] = { "Type a spool #", "Recent spools", "Matching spools", "Re-weigh now",
+                                            "Set location", "Archive spool", "New spool from selection", "Unlink" };
+static std::vector<int> listIds; static std::vector<String> listLabels;   // spool picker
+static int adjOrig = 0;
 
 static int listCount() {
   switch (ui) {
     case UI_PICK_MAT: return NMAT;
     case UI_PICK_BRAND: return NBRAND;
-    case UI_SETTINGS: return S_COUNT;
+    case UI_SETTINGS: return G_COUNT + 1;
+    case UI_SETGRP: return G_COUNTS[curGroup] + 1;
     case UI_SCAN: return scanN < 0 ? 1 : scanN + 1;
-    case UI_TEXT: return textTarget == T_SPOOL ? 4 + 10 : 3 + 26 + 26 + 10 + (int)strlen(TXT_SYMS);
+    case UI_SPOOLMENU: return SA_COUNT;
+    case UI_SPOOLLIST: return max(1, (int)listIds.size());
+    case UI_LOCLIST: return max(1, (int)cfg.locations.size());
+    case UI_TEXT: return textTarget == T_SPOOL ? 2 + 10 : 3 + 26 + 26 + 10 + (int)strlen(TXT_SYMS);
     default: return 1;
   }
 }
 static String tokenName(int i) {
-  if (textTarget == T_SPOOL) return i < 4 ? String(NUM_TOK[i]) : String((char)('0' + i - 4));
+  if (textTarget == T_SPOOL) return i == 0 ? String("OK") : i == 1 ? String("DEL") : String((char)('0' + i - 2));
   if (i == 0) return "OK"; if (i == 1) return "DEL"; if (i == 2) return "SPACE";
   i -= 3; if (i < 26) return String((char)('a' + i)); i -= 26; if (i < 26) return String((char)('A' + i));
   i -= 26; if (i < 10) return String((char)('0' + i)); i -= 10; return String(TXT_SYMS[i]);
-}
-static String setName(int i) {
-  static const char* N[] = { "Network", "Password", "Spoolman", "Spoolman address", "Test Spoolman",
-                             "Phone setup", "Batch mode", "Auto update", "Check for update", "Wi-Fi status", "Version", "Back" };
-  return N[i];
-}
-static String setValue(int i) {
-  switch (i) {
-    case S_NET: return wifiTrying ? "trying " + trySsid : (wifiSsid.length() ? wifiSsid : "not set");
-    case S_PASS: return wifiPass.length() ? "set" : "not set";
-    case S_SM: return smOn ? "On" : "Off";
-    case S_SMURL: { String u = smUrl; u.replace("http://", ""); return u.length() ? u : "not set"; }
-    case S_SMTEST: return smBusy() ? "testing..." : smReachable ? "reachable" : "tap to test";
-    case S_AP: return "start";
-    case S_BATCH: return batch ? "On" : "Off";
-    case S_AUTOUPD: return autoUpdate ? "Daily" : "Off";
-    case S_UPDNOW: return "tap to check now";
-    case S_STATUS: return wifiTrying ? "trying " + trySsid : wifiUp() ? WiFi.localIP().toString() : "connecting...";
-    case S_VER: return "v" FW_VERSION;
-    default: return "";
-  }
 }
 static String listName(int i) {
   switch (ui) {
     case UI_PICK_MAT: return MATERIALS[i].name;
     case UI_PICK_BRAND: return BRANDS[i];
-    case UI_SETTINGS: return setName(i);
+    case UI_SETTINGS: return i < G_COUNT ? String(GROUP_NAMES[i]) : String("Back");
+    case UI_SETGRP: return i < G_COUNTS[curGroup] ? String(G_ITEMS[curGroup][i].name) : String("Back");
     case UI_SCAN: return scanN < 0 ? String("Scanning...") : i < scanN ? scanSsid[i] : String("Type a name...");
-    case UI_TEXT: return tokenName(i);
+    case UI_SPOOLMENU: return SPOOL_ACTS[i];
+    case UI_SPOOLLIST: return listIds.empty() ? String("No spools found") : listLabels[i];
+    case UI_LOCLIST: return cfg.locations.empty() ? String("No locations (web page)") : cfg.locations[i];
     default: return "";
   }
 }
-static String listSub(int i) { return ui == UI_SETTINGS ? setValue(i) : String(""); }
+static String listSub(int i) {
+  if (ui == UI_SETGRP && i < G_COUNTS[curGroup]) return itemValue(curGroup, i);
+  if (ui == UI_PICK_MAT && MATERIALS[i].tmin > 0) return String(MATERIALS[i].tmin) + "-" + String(MATERIALS[i].tmax) + " C";
+  if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
+  return "";
+}
 static int listCurrent() { return ui == UI_PICK_MAT ? selMat : ui == UI_PICK_BRAND ? selBrand : -1; }
-static const char* listTitle() {
+static String listTitle() {
   switch (ui) {
     case UI_PICK_MAT: return "<  TYPE"; case UI_PICK_BRAND: return "<  BRAND"; case UI_SETTINGS: return "<  SETTINGS";
+    case UI_SETGRP: { String g = GROUP_NAMES[curGroup]; g.toUpperCase(); return "<  " + g; }
     case UI_SCAN: return "<  WI-FI NETWORK";
-    case UI_TEXT: return textTarget == T_PASS ? "<  WI-FI PASSWORD" : textTarget == T_SMURL ? "<  SPOOLMAN ADDRESS" :
-                         textTarget == T_SSID ? "<  NETWORK NAME" : "<  SPOOLMAN SPOOL #";
+    case UI_SPOOLMENU: return selSpool >= 0 ? "<  SPOOL #" + String(selSpool) : String("<  SPOOL");
+    case UI_SPOOLLIST: return "<  PICK A SPOOL"; case UI_LOCLIST: return "<  LOCATION";
     default: return "";
   }
 }
-
-static int listCY() { return ui == UI_TEXT ? 140 : 120; }
 
 static void drawList() {
   canvas.fillSprite(TFT_BLACK);
   canvas.setTextDatum(middle_center);
   canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
   canvas.drawString(listTitle(), 120, 28);
-  int n = listCount(), cur = listCurrent(), cy = listCY();
-  if (ui == UI_TEXT) {                                   // what has been typed so far
-    canvas.drawRoundRect(24, 44, 192, 28, 8, 0x4208);
-    String v = textBuf; canvas.setFont(&fonts::FreeSans9pt7b);
-    while (v.length() && canvas.textWidth(v) > 176) v.remove(0, 1);
-    canvas.setTextColor(TFT_WHITE); canvas.drawString(v + "_", 120, 59);
-  }
+  int n = listCount(), cur = listCurrent(), cy = 120;
   for (int k = -1; k <= 1; k++) {
     if (n < 2 && k) continue;
+    if (n == 2 && k == -1) continue;
     int i = ((pickCursor + k) % n + n) % n;
-    int y = cy + k * (ui == UI_TEXT ? 44 : 50);
+    int y = cy + k * 50;
     String nm = listName(i), sub = listSub(i);
     if (k == 0) {
       canvas.fillRoundRect(30, y - 24, 180, 48, 16, C_HI);
@@ -1103,20 +1594,84 @@ static void drawList() {
         canvas.drawString(sv, 120, y + 12);
       } else { textFit(nm, 160, &fonts::FreeSansBold12pt7b, &fonts::FreeSansBold9pt7b); canvas.drawString(nm, 120, y + 1); }
     } else {
-      int hh = ui == UI_TEXT ? 32 : 36;
-      canvas.fillRoundRect(44, y - hh / 2, 152, hh, 12, C_ROW);
+      canvas.fillRoundRect(44, y - 18, 152, 36, 12, C_ROW);
       textFit(nm, 136, &fonts::FreeSans9pt7b, &fonts::Font2);
+      String sv = nm; while (sv.length() > 3 && canvas.textWidth(sv) > 136) sv.remove(sv.length() - 1);
       canvas.setTextColor(0xC618);
-      canvas.drawString(nm, 120, y + 1);
+      canvas.drawString(sv, 120, y + 1);
     }
     if (i == cur) canvas.fillCircle(k == 0 ? 44 : 56, y, 3, TFT_GREENYELLOW);
   }
   canvas.setFont(&fonts::Font0); canvas.setTextColor(C_DIM);
-  if (ui != UI_TEXT) canvas.drawString(String(pickCursor + 1) + " / " + n, 120, 196);
-  canvas.drawString(ui == UI_TEXT ? "press: add  -  OK: done" : "press or tap middle to choose", 120, 210);
+  canvas.drawString(String(pickCursor + 1) + " / " + n, 120, 196);
+  canvas.drawString("press or tap middle to choose", 120, 210);
   canvas.pushSprite(0, 0);
 }
 
+// ---- text entry: characters scroll LEFT / RIGHT
+static String textTitle() {
+  switch (textTarget) { case T_PASS: return "<  WI-FI PASSWORD"; case T_SMURL: return "<  SPOOLMAN ADDRESS";
+    case T_SSID: return "<  NETWORK NAME"; case T_SPOOL: return "<  SPOOL #"; case T_NAME: return "<  DEVICE NAME"; }
+  return "";
+}
+static void drawText() {
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
+  canvas.drawString(textTitle(), 120, 30);
+  canvas.drawRoundRect(24, 50, 192, 30, 8, 0x4208);
+  String v = textBuf; canvas.setFont(&fonts::FreeSans9pt7b);
+  while (v.length() && canvas.textWidth(v) > 176) v.remove(0, 1);
+  canvas.setTextColor(TFT_WHITE); canvas.drawString(v + "_", 120, 65);
+  int n = listCount(), cy = 132;
+  for (int k = -2; k <= 2; k++) {
+    int i = ((pickCursor + k) % n + n) % n;
+    String t = tokenName(i);
+    if (k == 0) {
+      canvas.fillRoundRect(84, cy - 28, 72, 56, 16, C_HI); canvas.drawRoundRect(83, cy - 29, 74, 58, 17, TFT_WHITE);
+      canvas.setTextColor(TFT_WHITE); textFit(t, 64, &fonts::FreeSansBold18pt7b, &fonts::FreeSansBold9pt7b);
+      canvas.drawString(t, 120, cy + 1);
+    } else {
+      int x = 120 + (abs(k) == 1 ? 66 : 101) * (k > 0 ? 1 : -1);
+      int w = abs(k) == 1 ? 46 : 26;
+      canvas.fillRoundRect(x - w / 2, cy - 20, w, 40, 10, C_ROW);
+      canvas.setTextColor(abs(k) == 1 ? 0xC618 : 0x7BEF);
+      textFit(t, w - 4, abs(k) == 1 ? (const lgfx::IFont*)&fonts::FreeSansBold9pt7b : (const lgfx::IFont*)&fonts::Font2, &fonts::Font0);
+      canvas.drawString(t, x, cy + 1);
+    }
+  }
+  canvas.setFont(&fonts::Font0); canvas.setTextColor(C_DIM);
+  canvas.drawString("turn or tap left / right", 120, 186);
+  canvas.drawString("press or tap middle: add   OK: done", 120, 200);
+  canvas.pushSprite(0, 0);
+}
+
+// ---- numeric adjust: big value, turn to change, press to keep, hold to cancel
+static void drawAdjust() {
+  int* v; int lo, hi, st; numItem(curGroup, pickCursor, v, lo, hi, st);
+  canvas.fillSprite(TFT_BLACK); canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
+  canvas.drawString(G_ITEMS[curGroup][pickCursor].name, 120, 60);
+  canvas.setFont(&fonts::FreeSansBold24pt7b); canvas.setTextColor(TFT_WHITE);
+  String s = (curGroup == G_SCREEN && (pickCursor == 1 || pickCursor == 3)) ? secs(*v) : String(*v);
+  textFit(s, 200, &fonts::FreeSansBold24pt7b, &fonts::FreeSansBold12pt7b);
+  canvas.drawString(s, 120, 118);
+  int w = 160 * (*v - lo) / max(1, hi - lo);
+  canvas.drawRoundRect(40, 150, 160, 10, 5, 0x4208); canvas.fillRoundRect(40, 150, max(10, w), 10, 5, TFT_GREENYELLOW);
+  canvas.setFont(&fonts::Font0); canvas.setTextColor(C_DIM);
+  canvas.drawString("turn to change - press to keep", 120, 182);
+  canvas.drawString("hold to cancel", 120, 196);
+  canvas.pushSprite(0, 0);
+}
+
+static String confirmText; static void (*confirmFn)() = nullptr; static UiMode confirmBack = UI_HOME;
+static void drawConfirm() {
+  canvas.fillSprite(TFT_BLACK); canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_ORANGE); canvas.drawString(confirmText, 120, 100);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
+  canvas.drawString("press or tap to confirm", 120, 135); canvas.drawString("hold the dial to cancel", 120, 155);
+  canvas.pushSprite(0, 0);
+}
 // ---- colour ring: full draw on entry; after that only the old bead, the new bead and the
 // centre are repainted and pushed, so stepping through colours is instant.
 static void ringPatch(int idx) {                 // repaint the ring under a bead
@@ -1174,7 +1729,7 @@ static void drawAp() {
   canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_CYAN);
   canvas.drawString(apName, 120, 90);
   canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
-  canvas.drawString(String("password: ") + AP_PASS, 120, 110);
+  canvas.drawString(String("password: ") + cfg.apPass, 120, 110);
   canvas.drawString("2. Open in a browser", 120, 136);
   canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_CYAN);
   canvas.drawString("192.168.4.1", 120, 156);
@@ -1186,49 +1741,87 @@ static void drawAp() {
 
 // ---- navigation
 static void goHome() { ui = UI_HOME; needDraw = true; }
-static void openList(UiMode m, int cursor) { ui = m; pickCursor = cursor; needDraw = true; colorPrev = -1; beep(4200, 15); }
+static void openList(UiMode m, int cursor) { ui = m; pickCursor = cursor; needDraw = true; colorPrev = -1; sndUi(4200, 15); }
 static void openPicker(UiMode m) {
   if (m == UI_PICK_COLOR) openList(m, selSwatch >= 0 ? selSwatch : nearestSwatch(selRgb));
   else { ui = m; int c = listCurrent(); openList(m, c >= 0 ? c : 0); }
 }
 static void openText(TextTarget t, const String& start) {
-  textTarget = t; textBuf = start; openList(UI_TEXT, t == T_SPOOL ? 4 : 3);
+  textTarget = t; textBuf = start; openList(UI_TEXT, t == T_SPOOL ? 2 : 3);
 }
 static void openScan() {
   scanN = -1;
-  if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
   WiFi.scanDelete(); WiFi.scanNetworks(true);
   openList(UI_SCAN, 0);
 }
+static void openGroup(int g, int cursor = 0) { curGroup = g; openList(UI_SETGRP, cursor); }
+static void askConfirm(const String& t, void (*fn)(), UiMode back) { confirmText = t; confirmFn = fn; confirmBack = back; ui = UI_CONFIRM; needDraw = true; }
+static void openSpoolList(const SmResult& r) {
+  listIds = r.ids; listLabels = r.labels;
+  if (listIds.empty()) { setStatus("No spools found", 0xFFC040); goHome(); return; }
+  openList(UI_SPOOLLIST, 0);
+}
 static void backFromList() {
-  if (ui == UI_TEXT || ui == UI_SCAN) openList(UI_SETTINGS, ui == UI_SCAN ? S_NET : (textTarget == T_SMURL ? S_SMURL : S_PASS));
-  else goHome();
-  if (ui == UI_SETTINGS && textTarget == T_SPOOL) goHome();
-  beep(1800, 20);
+  switch (ui) {
+    case UI_SETGRP: openList(UI_SETTINGS, curGroup); break;
+    case UI_SCAN: openGroup(G_WIFI, 0); break;
+    case UI_TEXT:
+      if (textTarget == T_SPOOL) openList(UI_SPOOLMENU, SA_NUMBER);
+      else if (textTarget == T_NAME) openGroup(G_DEVICE, 0);
+      else if (textTarget == T_SMURL) openGroup(G_SPOOLMAN, 1);
+      else openGroup(G_WIFI, textTarget == T_PASS ? 1 : 0);
+      break;
+    case UI_SPOOLLIST: case UI_LOCLIST: openList(UI_SPOOLMENU, 0); break;
+    default: goHome();
+  }
+  sndUi(1800, 20);
 }
 
+static uint32_t protectUntil = 0; static String protectUid;
 static void writeNow() {
   ReaderState* p = presentReader();
-  if (!p) { setStatus("No tag on a reader", 0xFFC040); beep(800, 150); return; }
+  if (!p) { setStatus("No tag on a reader", 0xFFC040); sndUi(800, 150); return; }
   if (p->r == &rfidExt) exPortA();
-  if (!selectAgain(*p)) { setStatus("Tag moved - try again", 0xFFC040); beep(800, 150); return; }
+  if (!selectAgain(*p)) { setStatus("Tag moved - try again", 0xFFC040); sndUi(800, 150); return; }
+  if (cfg.protect && !(protectUid == p->uid && millis() < protectUntil)) {   // protect: already written? ask again
+    TagInfo t = readTag(*p->r);
+    if (t.ok) {
+      protectUid = p->uid; protectUntil = millis() + 5000;
+      setStatus("Tag has data - press WRITE again to overwrite", 0xFFC040, 5000); sndUi(900, 120);
+      p->r->PICC_HaltA(); return;
+    }
+    if (!selectAgain(*p)) { setStatus("Tag moved - try again", 0xFFC040); return; }
+  }
+  protectUntil = 0;
   doWrite(*p); p->r->PICC_HaltA();
-  // keep Spoolman's remaining weight in step with the scale
-  if (lastWriteOk && smOn && selSpool >= 0 && scaleBus != SB_NONE && scaleOk && grams > 5) smQueue(J_MEASURE, selSpool);
+  if (lastWriteOk) {
+    lastTagUid = p->uid;
+    if (smOn && selSpool >= 0) {
+      if (cfg.smAutoSend && scaleBus != SB_NONE && scaleOk && grams > 5) smQueue(J_MEASURE, selSpool, "", 0, true);
+      if (cfg.smTagField) pendingTag = selSpool;          // remember the tag ID on the spool (queued next)
+    }
+  }
 }
-
+static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
+  lastTagUid = uid; lastActivity = millis();
+  if (!t.ok) { setStatus(t.err + "  (" + uid.substring(0, 8) + ")", 0xFFC040, 4000); flash(0xFFC040, 400); tagSnd(1200, 80); return; }
+  String info = t.mat + " " + colorName(t.col.length() == 6 ? strtoul(t.col.c_str(), nullptr, 16) : selRgb) + (t.brand.length() ? " " + t.brand : "");
+  if (cfg.readReplace || manual) {
+    applyTag(t); dirty = true; lastChange = millis();
+    if (t.smId >= 0) onTagSpoolId(t.smId);
+    else if (smOn && cfg.smTagField && wifiUp()) smQueue(J_FINDTAG, -1, uid, 0, true);   // find the spool by tag ID
+    setStatus("Tag: " + info + (t.weightG >= 0 ? "  " + String(t.weightG) + " g" : ""), 0x60C0FF, 4000);
+  } else setStatus("On tag: " + info + (t.smId >= 0 ? "  #" + String(t.smId) : ""), 0x60C0FF, 6000);
+  flash(0x60C0FF, 400); tagSnd(2000, 60);
+}
 static void readNow() {
   ReaderState* p = presentReader();
-  if (!p) { setStatus("No tag on a reader", 0xFFC040); beep(800, 150); return; }
+  if (!p) { setStatus("No tag on a reader", 0xFFC040); sndUi(800, 150); return; }
   if (p->r == &rfidExt) exPortA();
-  if (!selectAgain(*p)) { setStatus("Tag moved - try again", 0xFFC040); beep(800, 150); return; }
+  if (!selectAgain(*p)) { setStatus("Tag moved - try again", 0xFFC040); sndUi(800, 150); return; }
   TagInfo t = readTag(*p->r);
   p->r->PICC_HaltA();
-  if (t.ok) {
-    applyTag(t); dirty = true; lastChange = millis(); onTagSpoolId(t.smId);
-    setStatus("Read: " + selMatName + " " + colorName(selRgb) + (t.smId >= 0 ? "  #" + String(t.smId) : ""), 0x60C0FF, 4000);
-    flash(0x60C0FF, 400); beep(2000, 60);
-  } else { setStatus(t.err, 0xFFC040, 4000); beep(1200, 80); }
+  handleTagData(t, p->uid, true);
 }
 
 static void textOk() {
@@ -1238,50 +1831,108 @@ static void textOk() {
       wifiTry(ss, textBuf); setStatus("Trying " + ss + " (20 s)...", 0x60C0FF, 20000); goHome(); break;
     }
     case T_SSID: pendingSsid = textBuf; openText(T_PASS, ""); break;
-    case T_SMURL: smUrl = textBuf; saveNet(); smQueue(J_PING); openList(UI_SETTINGS, S_SMURL); break;
+    case T_SMURL: smUrl = textBuf; saveCfg(); smQueue(J_PING); openGroup(G_SPOOLMAN, 1); break;
+    case T_NAME: { String n = textBuf; n.trim(); if (n.length()) { cfg.name = n; saveCfg(); setStatus("Name saved - restart to apply everywhere", 0x40E060); } openGroup(G_DEVICE, 0); break; }
     case T_SPOOL:
       if (textBuf.length()) { selSpool = textBuf.toInt(); smTare = 0; dirty = true; lastChange = millis(); smQueue(J_FETCH, selSpool); }
       goHome(); break;
   }
 }
 
+static void doRestart() { saveSel(); delay(200); ESP.restart(); }
+static void doFactory() { prefs.clear(); delay(200); ESP.restart(); }
+
+static void activateItem(int g, int i) {
+  int* v; int lo, hi, st;
+  if (numItem(g, i, v, lo, hi, st)) { adjOrig = *v; pickCursor = i; ui = UI_ADJUST; needDraw = true; return; }
+  switch (g) {
+    case G_WIFI:
+      if (i == 0) { openScan(); return; } if (i == 1) { openText(T_PASS, ""); return; }
+      if (i == 4) { apStart(); ui = UI_AP; needDraw = true; sndUi(3000, 40); return; }
+      break;
+    case G_SPOOLMAN:
+      if (i == 0) { smOn = !smOn; saveCfg(); if (smOn) smQueue(J_PING); homeCur = 0; }
+      if (i == 1) { openText(T_SMURL, smUrl); return; }
+      if (i == 2) { if (smQueue(J_PING)) setStatus("Testing Spoolman...", 0x60C0FF); }
+      if (i == 3) { cfg.smAutoSend = !cfg.smAutoSend; saveCfg(); }
+      if (i == 4) { cfg.smLists = !cfg.smLists; saveCfg(); if (cfg.smLists) smQueue(J_LISTS); else { buildLists(); resolveSel(); } }
+      if (i == 5) { cfg.smTares = !cfg.smTares; saveCfg(); if (cfg.smTares) smQueue(J_LISTS); }
+      if (i == 6 && !offQ.empty()) smQueue(J_FLUSH);
+      break;
+    case G_SCREEN: if (i == 4) { cfg.rot180 = !cfg.rot180; saveCfg(); applyScreen(); } break;
+    case G_SOUND:
+      if (i == 0) cfg.sound = !cfg.sound; if (i == 2) cfg.clkDial = !cfg.clkDial;
+      if (i == 3) cfg.clkTouch = !cfg.clkTouch; if (i == 4) cfg.sndTag = !cfg.sndTag; saveCfg(); break;
+    case G_TAGS:
+      if (i == 0) cfg.autoRead = !cfg.autoRead; if (i == 1) cfg.readReplace = !cfg.readReplace;
+      if (i == 2) cfg.wWeight = !cfg.wWeight; if (i == 3) cfg.wSpool = !cfg.wSpool; if (i == 4) cfg.wTemps = !cfg.wTemps;
+      if (i == 5) cfg.protect = !cfg.protect; if (i == 6) cfg.batch = !cfg.batch; saveCfg(); break;
+    case G_SCALE:
+      if (i == 0) { cfg.unit = (cfg.unit + 1) % 3; saveCfg(); }
+      if (i == 1 && scaleBus != SB_NONE) { zeroScale(); setStatus("Scale zeroed", 0xFFFFFF, 1500); }
+      break;
+    case G_UPDATES:
+      if (i == 0) { cfg.autoUpdate = !cfg.autoUpdate; saveCfg(); }
+      if (i == 1) { updQueue(true); goHome(); return; }
+      break;
+    case G_DEVICE:
+      if (i == 0) { openText(T_NAME, cfg.name); return; }
+      if (i == 2) { askConfirm("Restart SpoolDial?", doRestart, UI_SETGRP); return; }
+      if (i == 3) { askConfirm("Erase ALL settings?", doFactory, UI_SETGRP); return; }
+      break;
+  }
+  sndUi(3200, 30); needDraw = true;
+}
+
+static void spoolAction(int a) {
+  switch (a) {
+    case SA_NUMBER: openText(T_SPOOL, selSpool >= 0 ? String(selSpool) : String("")); return;
+    case SA_RECENT: if (smQueue(J_LIST, -1, "", 0)) setStatus("Loading spools...", 0x60C0FF); goHome(); return;
+    case SA_MATCH: if (smQueue(J_LIST, -1, "", 1)) setStatus("Loading spools...", 0x60C0FF); goHome(); return;
+    case SA_REWEIGH:
+      if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
+      if (scaleBus == SB_NONE || !scaleOk) { setStatus("No scale reading", 0xFFC040); goHome(); return; }
+      smQueue(J_MEASURE, selSpool); goHome(); return;
+    case SA_LOCATION:
+      if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
+      openList(UI_LOCLIST, 0); return;
+    case SA_ARCHIVE:
+      if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
+      askConfirm("Archive spool #" + String(selSpool) + "?", []() { smQueue(J_ARCHIVE, selSpool); goHome(); }, UI_SPOOLMENU); return;
+    case SA_NEW: if (smQueue(J_CREATE, -1, lastTagUid)) setStatus("Creating spool in Spoolman...", 0x60C0FF); goHome(); return;
+    case SA_UNLINK: selSpool = -1; smTare = 0; smInitial = 0; dirty = true; lastChange = millis(); goHome(); return;
+  }
+}
+
 static void chooseList() {
   int i = pickCursor;
   switch (ui) {
-    case UI_PICK_MAT: selMat = i; selMatName = MATERIALS[i].name; dirty = true; lastChange = millis(); goHome(); beep(3200, 30); return;
-    case UI_PICK_BRAND: selBrand = i; selBrandName = BRANDS[i]; dirty = true; lastChange = millis(); goHome(); beep(3200, 30); return;
+    case UI_PICK_MAT: selMat = i; selMatName = MATERIALS[i].name; dirty = true; lastChange = millis(); goHome(); sndUi(3200, 30); return;
+    case UI_PICK_BRAND: selBrand = i; selBrandName = BRANDS[i]; dirty = true; lastChange = millis(); goHome(); sndUi(3200, 30); return;
+    case UI_SETTINGS: if (i < G_COUNT) openGroup(i); else goHome(); return;
+    case UI_SETGRP: if (i < G_COUNTS[curGroup]) activateItem(curGroup, i); else openList(UI_SETTINGS, curGroup); return;
     case UI_SCAN:
       if (scanN < 0) return;
       if (i < scanN) { pendingSsid = scanSsid[i]; openText(T_PASS, ""); }
-      else openText(T_SSID, wifiSsid);
+      else openText(T_SSID, "");
       return;
-    case UI_TEXT: {
-      String t = tokenName(i);
-      if (t == "OK") { textOk(); return; }
-      if (t == "DEL") { if (textBuf.length()) textBuf.remove(textBuf.length() - 1); }
-      else if (t == "SPACE") textBuf += ' ';
-      else if (t == "NEW") { if (smQueue(J_CREATE)) setStatus("Creating spool in Spoolman...", 0x60C0FF); goHome(); return; }
-      else if (t == "NONE") { selSpool = -1; smTare = 0; dirty = true; lastChange = millis(); goHome(); return; }
-      else if (textBuf.length() < 63) textBuf += t;
-      beep(5000, 10); needDraw = true; return;
-    }
-    case UI_SETTINGS:
-      switch (i) {
-        case S_NET: openScan(); return;
-        case S_PASS: openText(T_PASS, ""); return;
-        case S_SM: smOn = !smOn; saveNet(); if (smOn) smQueue(J_PING); homeCur = 0; break;
-        case S_SMURL: openText(T_SMURL, smUrl); return;
-        case S_SMTEST: smQueue(J_PING); break;
-        case S_AP: apStart(); ui = UI_AP; needDraw = true; beep(3000, 40); return;
-        case S_BATCH: batch = !batch; dirty = true; lastChange = millis(); break;
-        case S_AUTOUPD: autoUpdate = !autoUpdate; saveNet(); break;
-        case S_UPDNOW: updQueue(true); goHome(); return;
-        case S_BACK: goHome(); return;
-        default: break;
-      }
-      beep(3200, 30); needDraw = true; return;
+    case UI_SPOOLMENU: spoolAction(i); return;
+    case UI_SPOOLLIST:
+      if (!listIds.empty()) { selSpool = listIds[i]; smTare = 0; dirty = true; lastChange = millis(); smQueue(J_FETCH, selSpool); }
+      goHome(); return;
+    case UI_LOCLIST:
+      if (!cfg.locations.empty()) smQueue(J_SETLOC, selSpool, cfg.locations[i]);
+      goHome(); return;
     default: return;
   }
+}
+static void textAdd() {
+  String t = tokenName(pickCursor);
+  if (t == "OK") { textOk(); return; }
+  if (t == "DEL") { if (textBuf.length()) textBuf.remove(textBuf.length() - 1); }
+  else if (t == "SPACE") textBuf += ' ';
+  else if (textBuf.length() < 63) textBuf += t;
+  sndUi(5000, 10); needDraw = true;
 }
 
 // ---- input
@@ -1296,14 +1947,14 @@ static int encSteps(bool accel = false) {
   if (e != encLast) { encAcc += e - encLast; encLast = e; encMoved = now; }
   int st = 0;
   if (abs(encAcc) >= encCpd) { st = encAcc / encCpd; encAcc -= (long)st * encCpd; }
-  else if (encAcc && now - encMoved > 70) {              // came to rest between our counts
+  else if (encAcc && now - encMoved > 70) {
     if (abs(encAcc) >= 2) { st = encAcc > 0 ? 1 : -1; if (encCpd == 4 && ++encHalf >= 3) encCpd = 2; }
     encAcc = 0;
   }
   if (!st) return 0;
   uint32_t dt = now - encLastStep; encLastStep = now;
-  if (accel) st *= dt < 25 ? 4 : dt < 50 ? 2 : 1;          // fast spin: skip
-  lastInput = now; M5Dial.Speaker.tone(6000, 6); needDraw = true;
+  if (accel) st *= dt < 25 ? 4 : dt < 50 ? 2 : 1;
+  lastInput = now; sndTick(); needDraw = true;
   return st;
 }
 
@@ -1319,30 +1970,30 @@ static void handleHome() {
     if (t.wasPressed()) { touchStart = millis(); touchX = t.x; touchY = t.y; touchLong = false; lastInput = millis(); }
     if (t.isPressed() && !touchLong && touchY >= 36 && touchY < 54 && scaleBus != SB_NONE && millis() - touchStart > 1500) {
       touchLong = true;
-      if (selBrand >= 0 && scaleOk && grams > 5) {
+      if (selBrandName.length() && scaleOk && grams > 5) {
         setTare(selBrand, grams);
         setStatus(String("Empty ") + selBrandName + " spool = " + (int)roundf(grams) + " g", 0x40E060);
-        beep(2600, 120);
-      } else { setStatus(selBrand < 0 ? "Pick a listed brand first" : "Put an empty spool on", 0xFFC040); beep(800, 150); }
+        sndUi(2600, 120);
+      } else { setStatus("Put an empty spool on", 0xFFC040); sndUi(800, 150); }
     }
     if (!(t.wasReleased() && !touchLong)) return;
-    if (touchY >= 36 && touchY < 54) { if (scaleBus != SB_NONE) { zeroScale(); setStatus("Scale zeroed", 0xFFFFFF, 1500); beep(2000, 50); } return; }
+    if (touchY >= 36 && touchY < 54) { if (scaleBus != SB_NONE) { zeroScale(); setStatus("Scale zeroed", 0xFFFFFF, 1500); sndUi(2000, 50); } return; }
     int i = touchY < 36 ? nRows() + 2 : homeHit(touchX, touchY);
     if (i < 0) return;
-    if (i != homeCur) { homeCur = i; beep(5000, 10); needDraw = true; return; }   // first tap highlights
+    if (i != homeCur) { homeCur = i; sndUi(5000, 10); needDraw = true; return; }   // first tap highlights
   }
-activate:                                                                         // press, or second tap
+activate:
   if (homeCur == nRows() + 2) {
-    batch = !batch; dirty = true; lastChange = millis(); needDraw = true;
+    cfg.batch = !cfg.batch; saveCfg(); needDraw = true;
     setStatus(batch ? "Batch ON: new tags are written" : "Batch OFF", batch ? 0xFFA040 : 0xFFFFFF);
-    beep(batch ? 3000 : 1500, 120);
+    sndUi(batch ? 3000 : 1500, 120);
   }
   else if (homeCur == nRows()) readNow();
   else if (homeCur == nRows() + 1) writeNow();
   else if (homeCur == 0) openPicker(UI_PICK_MAT);
   else if (homeCur == 1) openPicker(UI_PICK_BRAND);
   else if (homeCur == 2) openPicker(UI_PICK_COLOR);
-  else openText(T_SPOOL, selSpool >= 0 ? String(selSpool) : String(""));
+  else openList(UI_SPOOLMENU, 0);
 }
 
 static void handleList() {
@@ -1355,22 +2006,57 @@ static void handleList() {
   if (t.wasPressed()) lastInput = millis();
   if (t.wasReleased()) {
     lastInput = millis();
-    int cy = listCY(), sp = ui == UI_TEXT ? 44 : 50;
-    if (t.y < (ui == UI_TEXT ? 40 : 46)) { backFromList(); return; }
-    if (abs(t.y - cy) <= 26) { chooseList(); return; }
-    if (t.y < cy - 26 && t.y > cy - sp - 22) pickCursor = (pickCursor - 1 + n) % n;
-    else if (t.y > cy + 26 && t.y < cy + sp + 22) pickCursor = (pickCursor + 1) % n;
+    if (t.y < 46) { backFromList(); return; }
+    if (abs(t.y - 120) <= 26) { chooseList(); return; }
+    if (t.y < 94 && t.y > 52) pickCursor = (pickCursor - 1 + n) % n;
+    else if (t.y > 146 && t.y < 188) pickCursor = (pickCursor + 1) % n;
     else return;
-    beep(5000, 10); needDraw = true;
+    sndUi(5000, 10); needDraw = true;
   }
-  if (ui != UI_TEXT && millis() - lastInput > 30000) goHome();
+  if (millis() - lastInput > 30000) goHome();
+}
+
+static void handleText() {
+  int n = listCount();
+  int d = encSteps(true);
+  if (d) pickCursor = ((pickCursor + d) % n + n) % n;
+  if (M5Dial.BtnA.wasHold()) { backFromList(); return; }
+  if (M5Dial.BtnA.wasClicked()) { textAdd(); return; }
+  auto t = M5Dial.Touch.getDetail();
+  if (t.wasPressed()) lastInput = millis();
+  if (t.wasReleased()) {
+    lastInput = millis();
+    if (t.y < 44) { backFromList(); return; }
+    if (t.y < 100 || t.y > 170) return;
+    if (abs(t.x - 120) <= 38) { textAdd(); return; }
+    int step = t.x < 120 ? (t.x < 40 ? -2 : -1) : (t.x > 200 ? 2 : 1);
+    pickCursor = ((pickCursor + step) % n + n) % n; sndUi(5000, 10); needDraw = true;
+  }
+}
+
+static void handleAdjust() {
+  int* v; int lo, hi, st; numItem(curGroup, pickCursor, v, lo, hi, st);
+  int d = encSteps(true);
+  if (d) { *v = constrain(*v + d * st, lo, hi);
+    if (curGroup == G_SCREEN && pickCursor == 0) M5Dial.Display.setBrightness(cfg.bright);
+    if (curGroup == G_SOUND && pickCursor == 1) applySound(); }
+  auto t = M5Dial.Touch.getDetail();
+  if (M5Dial.BtnA.wasHold()) { *v = adjOrig; applyScreen(); applySound(); openGroup(curGroup, pickCursor); return; }
+  if (M5Dial.BtnA.wasClicked() || t.wasReleased()) { saveCfg(); applyScreen(); applySound(); sndUi(3200, 30); openGroup(curGroup, pickCursor); }
+}
+
+static void handleConfirm() {
+  encSteps();
+  auto t = M5Dial.Touch.getDetail();
+  if (M5Dial.BtnA.wasHold()) { ui = confirmBack; needDraw = true; return; }
+  if (M5Dial.BtnA.wasClicked() || t.wasReleased()) { if (confirmFn) confirmFn(); if (ui == UI_CONFIRM) { ui = confirmBack; needDraw = true; } }
 }
 
 static void handleColor() {
   int d = encSteps(true);
   if (d) pickCursor = ((pickCursor + d) % NSW + NSW) % NSW;
-  auto choose = [&]() { selSwatch = pickCursor; selRgb = SWATCHES[pickCursor].rgb; dirty = true; lastChange = millis(); goHome(); beep(3200, 30); };
-  if (M5Dial.BtnA.wasHold()) { goHome(); beep(1800, 20); return; }
+  auto choose = [&]() { selSwatch = pickCursor; selRgb = SWATCHES[pickCursor].rgb; dirty = true; lastChange = millis(); goHome(); sndUi(3200, 30); };
+  if (M5Dial.BtnA.wasHold()) { goHome(); sndUi(1800, 20); return; }
   if (M5Dial.BtnA.wasClicked()) { choose(); return; }
   auto t = M5Dial.Touch.getDetail();
   if (t.wasPressed()) lastInput = millis();
@@ -1380,8 +2066,8 @@ static void handleColor() {
     if (r < 64) { choose(); return; }
     if (r >= 90) {
       float a = atan2f(dy, dx) * RAD_TO_DEG + 90; if (a < 0) a += 360;
-      pickCursor = (int)roundf(a / (360.0f / NSW)) % NSW; beep(5000, 10); needDraw = true;
-    } else { goHome(); beep(1800, 20); }
+      pickCursor = (int)roundf(a / (360.0f / NSW)) % NSW; sndUi(5000, 10); needDraw = true;
+    } else { goHome(); sndUi(1800, 20); }
   }
   if (millis() - lastInput > 30000) goHome();
 }
@@ -1390,10 +2076,9 @@ static void handleAp() {
   encSteps();
   auto t = M5Dial.Touch.getDetail();
   if (M5Dial.BtnA.wasClicked() || M5Dial.BtnA.wasHold() || t.wasReleased()) {
-    apStop(); openList(UI_SETTINGS, S_AP); setStatus("Phone setup closed", 0xFFFFFF);
+    apStop(); openGroup(G_WIFI, 4); setStatus("Phone setup closed", 0xFFFFFF);
   }
 }
-
 // ---- install a firmware update (blocking, with a progress screen; restarts when done)
 static void drawUpd(const String& l1, const String& l2, int pct) {
   canvas.fillSprite(TFT_BLACK); canvas.setTextDatum(middle_center);
@@ -1426,22 +2111,23 @@ static void installUpdate(const String& ver, const String& url) {
 
 // ---------------------------------------------------------------- main
 void setup() {
-  auto cfg = M5.config();
-  M5Dial.begin(cfg, true, false);
+  auto cfg5 = M5.config();
+  M5Dial.begin(cfg5, true, false);
   M5Dial.BtnA.setHoldThresh(1000);
-  M5Dial.Display.setRotation(0);
-  M5Dial.Display.setBrightness(160);
-  canvas.setColorDepth(16);
-  canvas.createSprite(240, 240);
-  buildRing();
   prefs.begin("spooldial", false);
+  loadCfg();
   loadSel();
   loadNet();
+  loadOffQ();
+  canvas.setColorDepth(16);
+  canvas.createSprite(240, 240);
+  applyScreen(); applySound();
+  buildRing();
 
   canvas.fillSprite(TFT_BLACK);
   canvas.setTextDatum(middle_center);
   canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
-  canvas.drawString("SpoolDial", 120, 105);
+  canvas.drawString(cfg.name, 120, 105);
   canvas.setFont(&fonts::Font2); canvas.setTextColor(TFT_DARKGREY);
   canvas.drawString("v" FW_VERSION, 120, 135);
   canvas.pushSprite(0, 0);
@@ -1458,34 +2144,67 @@ void setup() {
     boostRf(rfidExt);
     rd[0].enabled = true;
   }
+  WiFi.setHostname(hostName().c_str());
   netApply();
   webStart();
-  xTaskCreatePinnedToCore(smTask, "spoolman", 10240, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(smTask, "spoolman", 12288, nullptr, 1, nullptr, 0);
   encLast = M5Dial.Encoder.read();
+  lastActivity = millis();
   char vb[48];
   if (intVer == 0x00 || intVer == 0xFF) snprintf(vb, sizeof vb, "Dial reader NOT FOUND (%02X)", intVer);
   else snprintf(vb, sizeof vb, "Reader OK%s%s", hasExt ? " +Port A" : "", scaleBus != SB_NONE ? " +scale" : "");
   setStatus(vb, (intVer == 0x00 || intVer == 0xFF) ? 0xFF5050 : 0xA0A0A0, 5000);
-  beep(2500, 40);
+  sndUi(2500, 40);
+}
+
+// screen dimming / sleep: any input wakes it (that input is not used for anything else)
+static bool screenWake() {
+  auto t = M5Dial.Touch.getDetail();
+  bool input = M5Dial.Encoder.read() != encLast || t.isPressed() || t.wasReleased() || M5Dial.BtnA.isPressed() || M5Dial.BtnA.wasReleased();
+  uint32_t now = millis();
+  if (input) {
+    lastActivity = now;
+    if (screenAsleep || screenDim) {
+      bool wasAsleep = screenAsleep;
+      M5Dial.Display.setBrightness(cfg.bright); screenAsleep = screenDim = false; needDraw = true;
+      if (wasAsleep) { encLast = M5Dial.Encoder.read(); return true; }   // swallow the waking input
+    }
+    return false;
+  }
+  uint32_t idle = (now - lastActivity) / 1000;
+  if (cfg.offAfter > 0 && idle >= (uint32_t)cfg.offAfter && !screenAsleep) { M5Dial.Display.setBrightness(0); screenAsleep = true; }
+  else if (cfg.dimAfter > 0 && idle >= (uint32_t)cfg.dimAfter && !screenDim && !screenAsleep) { M5Dial.Display.setBrightness(min(cfg.dimLevel, cfg.bright)); screenDim = true; }
+  return false;
 }
 
 void loop() {
   M5Dial.update();
-  switch (ui) {
+  bool swallow = screenWake();
+  if (!swallow) switch (ui) {
     case UI_HOME: handleHome(); break;
     case UI_PICK_COLOR: handleColor(); break;
     case UI_AP: handleAp(); break;
+    case UI_TEXT: handleText(); break;
+    case UI_ADJUST: handleAdjust(); break;
+    case UI_CONFIRM: handleConfirm(); break;
     default: handleList(); break;
   }
   if (web) web->handleClient();
+  if (webRestart) { delay(300); doRestart(); }
+  if (webFactory) { delay(300); doFactory(); }
   static uint32_t nextUpd = 60000;                       // first check a minute after start, then daily
-  if (webUpdCheck) { webUpdCheck = false; updQueue(true); }
-  if (autoUpdate && wifiUp() && (int32_t)(millis() - nextUpd) > 0) { if (updQueue(false)) nextUpd = millis() + 24UL * 3600UL * 1000UL; }
+  if (cfg.autoUpdate && wifiUp() && (int32_t)(millis() - nextUpd) > 0) { if (updQueue(false)) nextUpd = millis() + 24UL * 3600UL * 1000UL; }
   if (usingDefaultWifi && wifiUp()) { usingDefaultWifi = false; prefs.putString("ssid", wifiSsid); prefs.putString("pass", wifiPass); }
   if (webWifiChange) { webWifiChange = false; wifiTry(webNewSsid, webNewPass); setStatus("Trying " + webNewSsid + " (20 s)...", 0x60C0FF, 20000); }
-  wifiTryPoll([](const String& m, uint32_t c) { setStatus(m, c, 6000); beep(c == 0x40E060 ? 2600 : 600, 120); });
-  if (webSaved) { webSaved = false; if (smOn && !wifiTrying) smQueue(J_PING); if (!wifiTrying) setStatus("Settings saved from browser", 0x40E060); }
+  wifiTryPoll([](const String& m, uint32_t c) { setStatus(m, c, 6000); sndUi(c == 0x40E060 ? 2600 : 600, 120); });
   smPoll();
+  // follow-up Spoolman jobs, one at a time
+  if (smOn && !jobPending && !resReady && wifiUp()) {
+    if (pendingFetch >= 0) { if (smQueue(J_FETCH, pendingFetch, "", 1, true)) pendingFetch = -1; }
+    else if (pendingTag >= 0 && lastTagUid.length()) { if (smQueue(J_SETTAG, pendingTag, lastTagUid, 0, true)) pendingTag = -1; }
+    else if (pendingArchive >= 0) { if (smQueue(J_ARCHIVE, pendingArchive, "", 0, true)) pendingArchive = -1; }
+    else if (!offQ.empty() && smReachable) { static uint32_t lastFlush = 0; if (millis() - lastFlush > 30000) { lastFlush = millis(); smQueue(J_FLUSH, -1, "", 0, true); } }
+  }
 
   static uint32_t lastPoll = 0, lastScale = 0, lastTick = 0, lastNet = 0;
   static int which = 0, lastG = INT_MIN;
@@ -1497,27 +2216,37 @@ void loop() {
     lastScale = now;
     bool ok = readScale(); exPortA();
     int g = (int)roundf(grams);
-    if (ok != scaleOk || g != lastG) { scaleOk = ok; lastG = g; if (ui == UI_HOME) needDraw = true; }
+    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME) needDraw = true; }
   }
   if (ui == UI_SCAN && scanN < 0) {
     int k = WiFi.scanComplete();
     if (k >= 0) { scanN = min(k, MAX_SCAN); for (int i = 0; i < scanN; i++) scanSsid[i] = WiFi.SSID(i); WiFi.scanDelete(); needDraw = true; }
     else if (k == WIFI_SCAN_FAILED) { scanN = 0; needDraw = true; }
   }
-  if (now - lastNet > 1000) {                             // Wi-Fi up/down, AP clients
+  if (now - lastNet > 1000) {
     lastNet = now;
     bool up = wifiUp();
     if (up != lastUp) {
       lastUp = up; needDraw = true;
-      if (up) { MDNS.end(); if (MDNS.begin("spooldial")) MDNS.addService("http", "tcp", 80); if (smOn) smQueue(J_PING); }
+      if (up) { MDNS.end(); if (MDNS.begin(hostName().c_str())) MDNS.addService("http", "tcp", 80);
+                if (smOn) { smQueue(J_PING, -1, "", 0, true); if (cfg.smLists || cfg.smTares) pendingLists = true; } }
     }
-    if (ui == UI_AP || ui == UI_SETTINGS) needDraw = true;
+    if (ui == UI_AP || ui == UI_SETGRP) needDraw = true;
   }
+  if (pendingLists && smOn && !jobPending && !resReady && wifiUp()) { if (smQueue(J_LISTS, -1, "", 0, true)) pendingLists = false; }
   bool st = now < statusUntil, fl = now < flashUntil, se = now < seenUntil;
   if (st != lastStatus || fl != lastFlash || se != lastSeen) { lastStatus = st; lastFlash = fl; lastSeen = se; needDraw = true; }
   if (dirty && now - lastChange > 3000) { saveSel(); dirty = false; }
-  if (needDraw && now - lastTick > 16) {
+  if (needDraw && !screenAsleep && now - lastTick > 16) {
     lastTick = now; needDraw = false;
-    if (ui == UI_HOME) drawHome(); else if (ui == UI_PICK_COLOR) drawColor(); else if (ui == UI_AP) drawAp(); else drawList();
+    switch (ui) {
+      case UI_HOME: drawHome(); break;
+      case UI_PICK_COLOR: drawColor(); break;
+      case UI_AP: drawAp(); break;
+      case UI_TEXT: drawText(); break;
+      case UI_ADJUST: drawAdjust(); break;
+      case UI_CONFIRM: drawConfirm(); break;
+      default: drawList(); break;
+    }
   }
 }
