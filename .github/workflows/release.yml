@@ -1,9 +1,12 @@
 name: release
-# Push a tag like v1.6.1 (matching FW_VERSION in SpoolDial.ino) to build and publish a release.
+# Bump FW_VERSION in SpoolDial/SpoolDial.ino and push to main: if there is no release for that
+# version yet, this builds the firmware and publishes release vX.Y.Z (the tag is created here).
 # The Dial checks the latest release daily and installs SpoolDial.bin when it is newer.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["SpoolDial/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -11,12 +14,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Tag must match FW_VERSION
+      - name: Read FW_VERSION, skip if already released
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v=$(grep -oP '#define FW_VERSION "\K[^"]+' SpoolDial/SpoolDial.ino)
-          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "Tag ${GITHUB_REF_NAME} != FW_VERSION v$v"; exit 1; }
-      - uses: arduino/setup-arduino-cli@v2
+          echo "tag=v$v" >> $GITHUB_OUTPUT
+          if gh release view "v$v" >/dev/null 2>&1; then echo "exists=true" >> $GITHUB_OUTPUT; else echo "exists=false" >> $GITHUB_OUTPUT; fi
+      - if: steps.ver.outputs.exists == 'false'
+        uses: arduino/setup-arduino-cli@v2
       - name: Install ESP32 core and libraries
+        if: steps.ver.outputs.exists == 'false'
         run: |
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
@@ -24,14 +33,18 @@ jobs:
           arduino-cli core install esp32:esp32@3.1.1
           arduino-cli lib install "M5Dial@1.0.3" "M5Unified@0.3.1" "M5GFX@0.3.1" "ArduinoJson@7.4.2"
       - name: Build
+        if: steps.ver.outputs.exists == 'false'
         run: |
           arduino-cli compile --fqbn esp32:esp32:m5stack_stamp_s3:FlashSize=8M \
             --build-property build.partitions=default_8MB --build-property upload.maximum_size=3342336 \
             --output-dir build SpoolDial
           cp build/SpoolDial.ino.bin SpoolDial.bin
           cp build/SpoolDial.ino.merged.bin SpoolDial-merged.bin
-      - uses: softprops/action-gh-release@v2
+      - if: steps.ver.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             SpoolDial.bin
             SpoolDial-merged.bin

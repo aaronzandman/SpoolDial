@@ -17,8 +17,9 @@ to Spoolman over Wi-Fi.
 
 ## Releasing
 1. Bump `FW_VERSION` in `SpoolDial/SpoolDial.ino`.
-2. Commit, then tag and push: `git tag v1.6.1 && git push --tags`.
-3. The `release` workflow builds and publishes `SpoolDial.bin` + `SpoolDial-merged.bin`.
+2. Commit and push to `main`.
+3. The `release` workflow sees a version with no release yet, builds it, and publishes release
+   `vX.Y.Z` with `SpoolDial.bin` + `SpoolDial-merged.bin` (it creates the tag itself).
 
 ## Default Wi-Fi
 Copy `SpoolDial/secrets.example.h` to `SpoolDial/secrets.h` (git-ignored) for a local build with a
