@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.7.7"
+#define FW_VERSION "1.7.8"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -2143,7 +2143,7 @@ static bool downloadOnce(const String& url0, String& err) {
     if (len <= 0) { err = "unknown file size"; h.end(); return false; }
     if (!Update.begin(len)) { err = String("no room: ") + Update.errorString(); h.end(); return false; }
     NetworkClient* st = h.getStreamPtr();
-    static uint8_t buf[2048];
+    static uint8_t buf[8192];
     int got = 0, lastPct = -1; uint32_t lastData = millis();
     while (got < len) {
       int av = st->available();
@@ -2152,11 +2152,11 @@ static bool downloadOnce(const String& url0, String& err) {
         if (n > 0) {
           if (Update.write(buf, n) != (size_t)n) { err = String("write: ") + Update.errorString(); Update.abort(); h.end(); return false; }
           got += n; lastData = millis();
-          int pct = (int)(100LL * got / len); if (pct != lastPct) { lastPct = pct; updProgress(pct); }
+          int pct = (int)(100LL * got / len); if (pct >= lastPct + 2 || pct == 100) { lastPct = pct; updProgress(pct); }
         }
       } else {
         if (!st->connected() || millis() - lastData > 20000) { err = "download stopped at " + String(got) + "/" + String(len); Update.abort(); h.end(); return false; }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(1);
       }
     }
     h.end();
@@ -2166,6 +2166,7 @@ static bool downloadOnce(const String& url0, String& err) {
   err = "too many redirects"; return false;
 }
 static void runInstall(const SmJob& j, SmResult& r) {
+  WiFi.setSleep(false);                                  // Wi-Fi power saving cuts download speed several times over
   for (int attempt = 1; attempt <= 3; attempt++) {
     if (downloadOnce(j.str, r.err)) { r.ok = true; return; }
     r.err = "try " + String(attempt) + ": " + r.err;
@@ -2230,6 +2231,7 @@ void setup() {
   }
   WiFi.setHostname(hostName().c_str());
   netApply();
+  WiFi.setSleep(false);                    // USB powered: no Wi-Fi power saving (faster web page and downloads)
   webStart();
   xTaskCreatePinnedToCore(smTask, "spoolman", 12288, nullptr, 1, nullptr, 0);
   encLast = M5Dial.Encoder.read();
