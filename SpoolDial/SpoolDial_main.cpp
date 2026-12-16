@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.7.5"
+#define FW_VERSION "1.7.6"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -1158,7 +1158,7 @@ customColors:L('lcust').map(l=>{const p=l.split(',');return{hex:p[0].trim().repl
 locations:L('llocs'),hiddenColors:[...document.querySelectorAll('#lhide input')].filter(e=>!e.checked).map(e=>e.dataset.h)};
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Lists saved',!r.err);load()}
 async function load(){C=await j('/api/cfg');$('title').textContent=C.name;document.title=C.name;build();fillLists();
-$('fw').textContent='Firmware v'+C.fw;const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
+$('fw').textContent='Firmware v'+C.fw+(C.updErr?' - last update error: '+C.updErr:'');const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
 $('wssid').innerHTML='<option value="'+w.ssid+'">'+w.ssid+' (current)</option>';
 $('lloc').innerHTML=C.locations.map(l=>'<option>'+l+'</option>').join('');state()}
 async function state(){S=await j('/api/state');const sel=(id,arr,cur)=>{const e=$(id);if(document.activeElement==e)return;e.innerHTML=arr.map(x=>'<option'+(x==cur?' selected':'')+'>'+x+'</option>').join('')};
@@ -1194,6 +1194,7 @@ static void webCfgGet() {
   for (int i = 0; i < N_BUILTIN_SW; i++) { JsonObject o = b.add<JsonObject>(); o["hex"] = hex6(BUILTIN_SW[i].rgb); o["name"] = BUILTIN_SW[i].name; }
   JsonObject w = d["wifi"].to<JsonObject>(); w["ssid"] = wifiUp() ? WiFi.SSID() : wifiSsid;
   w["ip"] = wifiUp() ? WiFi.localIP().toString() : ""; w["note"] = netNote;
+  d["updErr"] = prefs.getString("upderr", "");
   sendJson(d);
 }
 static void applyCfgChange() { buildLists(); if (cfg.smLists) smQueue(J_LISTS, -1, "", 0, true); resolveSel(); applyScreen(); applySound(); saveCfg(); needDraw = true; }
@@ -2119,27 +2120,68 @@ static void installUpdate(const String& ver, const String& url) {
   job = SmJob(); job.type = J_INSTALL; job.str = url; job.mat = ver;
   jobPending = true;
 }
-static void runInstall(const SmJob& j, SmResult& r) {
-  static int lastPct; lastPct = -1;
-  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  httpUpdate.rebootOnUpdate(false);
-  httpUpdate.onProgress([](int cur, int total) {
-    int pct = total > 0 ? (int)(100LL * cur / total) : 0;
-    if (pct != lastPct) { lastPct = pct; updProgress(pct); }
-  });
-  for (int attempt = 1; attempt <= 3; attempt++) {
+// Download without HTTPUpdate: GitHub answers the asset URL with a redirect to another host, and
+// following that inside one HTTPClient fails on this core. So: 1) ask github.com for the redirect,
+// 2) open the real file with a fresh connection and stream it into the OTA partition.
+static String memInfo() { return "heap " + String(ESP.getFreeHeap() / 1024) + "k/" + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024) + "k"; }
+static bool downloadOnce(const String& url0, String& err) {
+  String url = url0;
+  for (int hop = 0; hop < 4; hop++) {                    // resolve redirects by hand
     NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(20);
-    t_httpUpdate_return u = httpUpdate.update(cl, j.str);
-    if (u == HTTP_UPDATE_OK) { r.ok = true; return; }
-    r.err = httpUpdate.getLastErrorString() + " (" + String(httpUpdate.getLastError()) + ", heap " +
-            String(ESP.getFreeHeap() / 1024) + "k/" + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024) + "k)";
+    HTTPClient h; h.useHTTP10(true); h.setTimeout(20000); h.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    h.setUserAgent("SpoolDial/" FW_VERSION);
+    const char* keys[] = { "Location" }; h.collectHeaders(keys, 1);
+    if (!h.begin(cl, url)) { err = "bad URL"; return false; }
+    int code = h.GET();
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+      url = h.header("Location"); h.end();
+      if (!url.length()) { err = "redirect without a location"; return false; }
+      continue;
+    }
+    if (code != 200) { err = "HTTP " + String(code) + " " + HTTPClient::errorToString(code) + " (hop " + String(hop) + ", " + memInfo() + ")"; h.end(); return false; }
+    int len = h.getSize();
+    if (len <= 0) { err = "unknown file size"; h.end(); return false; }
+    if (!Update.begin(len)) { err = String("no room: ") + Update.errorString(); h.end(); return false; }
+    NetworkClient* st = h.getStreamPtr();
+    static uint8_t buf[2048];
+    int got = 0, lastPct = -1; uint32_t lastData = millis();
+    while (got < len) {
+      int av = st->available();
+      if (av > 0) {
+        int n = st->readBytes(buf, min(av, (int)sizeof buf));
+        if (n > 0) {
+          if (Update.write(buf, n) != (size_t)n) { err = String("write: ") + Update.errorString(); Update.abort(); h.end(); return false; }
+          got += n; lastData = millis();
+          int pct = (int)(100LL * got / len); if (pct != lastPct) { lastPct = pct; updProgress(pct); }
+        }
+      } else {
+        if (!st->connected() || millis() - lastData > 20000) { err = "download stopped at " + String(got) + "/" + String(len); Update.abort(); h.end(); return false; }
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+    }
+    h.end();
+    if (!Update.end(true)) { err = String("verify: ") + Update.errorString(); return false; }
+    return true;
+  }
+  err = "too many redirects"; return false;
+}
+static void runInstall(const SmJob& j, SmResult& r) {
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (downloadOnce(j.str, r.err)) { r.ok = true; return; }
+    r.err = "try " + String(attempt) + ": " + r.err;
     vTaskDelay(pdMS_TO_TICKS(1500));
   }
 }
 static void installDone(const SmResult& r) {
-  if (r.ok) { drawUpdDirect("Updated to " + job.mat, "restarting..."); updProgress(100); beep(3200, 120); delay(1200); ESP.restart(); }
+  if (r.ok) { prefs.remove("upderr"); drawUpdDirect("Updated to " + job.mat, "restarting..."); updProgress(100); beep(3200, 120); delay(1200); ESP.restart(); }
   updating = false;
-  canvas.createSprite(240, 240);
+  prefs.putString("upderr", r.err);                      // also shown on the web page
+  drawUpdDirect("Update failed", "details below");        // straight to the screen, readable even if memory is short
+  { auto& D = M5Dial.Display; D.setFont(&fonts::Font0); D.setTextColor(TFT_ORANGE, TFT_BLACK); D.setTextDatum(top_left);
+    String e = r.err; int y = 132; while (e.length() && y < 200) { String l = e.substring(0, 30); e.remove(0, 30); D.drawString(l, 30, y); y += 11; } }
+  beep(500, 300);
+  delay(10000);
+  if (!canvas.createSprite(240, 240)) ESP.restart();     // not enough memory back: a restart sorts it out
   if (web) web->begin();
   ui = UI_HOME; colorPrev = -1;
   setStatus("Update failed: " + r.err, 0xFF5050, 15000);
