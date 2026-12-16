@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.8.1"
+#define FW_VERSION "1.8.2"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -982,6 +982,14 @@ static void offQAdd(int id, float g) {
 }
 
 static String lastTagUid;                 // UID of the last tag read or written
+// Spoolman health for the status icon: 0 waiting / unknown, 1 OK, 2 problem
+static int smHealth = 0; static uint32_t smDownSince = 0;
+static void smNoteResult(bool ok, bool unreachable) {
+  if (ok) { smHealth = 1; smDownSince = 0; return; }
+  if (!unreachable) { smHealth = 2; return; }            // Spoolman answered with an error
+  if (!smDownSince) smDownSince = millis();
+  smHealth = millis() - smDownSince > 120000 ? 2 : 0;    // unreachable: spotty at first, a problem after 2 min
+}
 static bool smQueue(JobType t, int id = -1, const String& str = "", int mode = 0, bool quiet = false) {
   if (!smOn) return false;
   if (jobPending || resReady) { if (!quiet) setStatus("Spoolman busy - try again", 0xFFC040); return false; }
@@ -1025,6 +1033,7 @@ static void smPoll() {                   // main loop: pick up a finished job
     return;
   }
   if (r.type == J_INSTALL) { installDone(r); return; }
+  if (r.type != J_UPDCHECK) smNoteResult(r.ok || r.type == J_FLUSH && r.done > 0, r.unreachable);
   if (r.type == J_MEASURE || r.type == J_FLUSH) for (auto& p : r.failed) offQAdd(p.first, p.second);
   if (r.type == J_FLUSH) {
     std::vector<std::pair<int, float>> keep;
@@ -1418,14 +1427,26 @@ static uint16_t wifiColor() {
 }
 static void drawWifiIcon(int x, int y, uint16_t col) {   // (x, y) = bottom point of the fan
   canvas.fillCircle(x, y - 1, 2, col);
-  for (int r = 6; r <= 14; r += 4) canvas.fillArc(x, y, r, r - 2, 225, 315, col);
+  for (int r = 4; r <= 10; r += 3) canvas.fillArc(x, y, r, r - 2, 225, 315, col);
+}
+// Spoolman symbol (a spool): green = connected and nothing waiting, flashing yellow = connecting,
+// busy or weights waiting to upload, solid red = Spoolman reports an error or has been unreachable 2 min
+static uint16_t smColor() {
+  if (!wifiUp()) return smHealth == 2 ? TFT_RED : WIFI_YELLOW;
+  if (smHealth == 2 && !smBusy()) return TFT_RED;
+  if (smHealth == 0 || smBusy() || !offQ.empty()) return WIFI_YELLOW;
+  return TFT_GREEN;
+}
+static void drawSpoolIcon(int x, int y, uint16_t col) {  // spool seen from the side: rim, three windows, hub
+  canvas.fillCircle(x, y, 9, col); canvas.fillCircle(x, y, 7, TFT_BLACK);
+  for (int k = 0; k < 3; k++) canvas.fillArc(x, y, 6, 4, k * 120 - 35, k * 120 + 35, col);
+  canvas.fillCircle(x, y, 2, col); canvas.drawPixel(x, y, TFT_BLACK);
 }
 static void drawNetBadge() {
+  bool blinkOn = (millis() / 500) % 2 == 0;
   uint16_t wc = wifiColor();
-  if (wc != WIFI_YELLOW || (millis() / 500) % 2 == 0) drawWifiIcon(171, 31, wc);   // yellow flashes while connecting
-  if (smOn) { canvas.setFont(&fonts::Font0); canvas.setTextDatum(middle_left);
-    canvas.setTextColor(smBusy() ? TFT_CYAN : (smReachable ? (offQ.empty() ? TFT_GREENYELLOW : TFT_ORANGE) : C_DIM)); canvas.drawString("SM", 185, 23);
-    canvas.setTextDatum(middle_center); }
+  if (wc != WIFI_YELLOW || blinkOn) drawWifiIcon(66, 32, wc);          // left of the BATCH button
+  if (smOn) { uint16_t sc = smColor(); if (sc != WIFI_YELLOW || blinkOn) drawSpoolIcon(174, 25, sc); }   // right of it
 }
 static String spoolLabel() { return smBusy() ? String("...") : selSpool >= 0 ? "#" + String(selSpool) : String("none"); }
 
@@ -1441,7 +1462,7 @@ static void drawHome() {
     canvas.setTextColor(batch ? TFT_BLACK : (hi ? TFT_WHITE : C_DIM));
     canvas.drawString(batch ? "BATCH ON" : "BATCH OFF", 120, 23);
   }
-  if (millis() < seenUntil) canvas.fillCircle(64, 23, 4, TFT_GREENYELLOW);
+  if (millis() < seenUntil) canvas.fillCircle(120, 4, 3, TFT_GREENYELLOW);
   drawNetBadge();
   if (millis() < statusUntil) {
     canvas.setTextColor(c565(statusColor)); canvas.setFont(&fonts::Font2);
@@ -2375,7 +2396,8 @@ void loop() {
   }
   if (pendingLists && smOn && !jobPending && !resReady && wifiUp()) { if (smQueue(J_LISTS, -1, "", 0, true)) pendingLists = false; }
   static uint32_t lastBlink = 0;
-  if (ui == UI_HOME && now - lastBlink >= 500 && wifiColor() == WIFI_YELLOW) { lastBlink = now; needDraw = true; }
+  if (ui == UI_HOME && now - lastBlink >= 500 && (wifiColor() == WIFI_YELLOW || (smOn && smColor() == WIFI_YELLOW))) { lastBlink = now; needDraw = true; }
+  static uint16_t lastSc = 0; if (smOn && ui == UI_HOME) { uint16_t sc = smColor(); if (sc != lastSc) { lastSc = sc; needDraw = true; } }
   bool st = now < statusUntil, fl = now < flashUntil, se = now < seenUntil;
   if (st != lastStatus || fl != lastFlash || se != lastSeen) { lastStatus = st; lastFlash = fl; lastSeen = se; needDraw = true; }
   if (dirty && now - lastChange > 3000) { saveSel(); dirty = false; }
