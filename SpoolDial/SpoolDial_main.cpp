@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.7.9"
+#define FW_VERSION "1.8.0"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -95,6 +95,7 @@ struct Cfg {
   // lists
   std::vector<Material> mats; std::vector<String> brands; std::vector<float> tares;   // tares[i] for brands[i]
   std::vector<uint32_t> hideCol; std::vector<Swatch> custCol; std::vector<String> locations;
+  std::vector<uint32_t> colorOrder;                       // the user's order of the colours (empty = default)
 };
 static Cfg cfg;
 
@@ -119,6 +120,12 @@ static void buildLists() {
     if (!hid) SWATCHES.push_back(BUILTIN_SW[i]);
   }
   for (auto& c : cfg.custCol) SWATCHES.push_back(c);
+  if (!cfg.colorOrder.empty()) {                         // user order first, anything not listed keeps its place after
+    std::vector<Swatch> o;
+    for (auto rgb : cfg.colorOrder) for (auto& sw : SWATCHES) if (sw.rgb == rgb) { o.push_back(sw); break; }
+    for (auto& sw : SWATCHES) { bool in = false; for (auto& x : o) if (x.rgb == sw.rgb) in = true; if (!in) o.push_back(sw); }
+    SWATCHES = o;
+  }
   if (SWATCHES.empty()) SWATCHES.push_back(BUILTIN_SW[0]);
   MATERIALS = cfg.mats; if (MATERIALS.empty()) MATERIALS.push_back(DEF_MATS[0]);
   BRANDS = cfg.brands; if (BRANDS.empty()) BRANDS.push_back("Generic");
@@ -564,6 +571,7 @@ static void cfgToJson(JsonDocument& d, bool withSecrets) {
   JsonArray cc = d["customColors"].to<JsonArray>();
   for (auto& c : cfg.custCol) { JsonObject o = cc.add<JsonObject>(); o["hex"] = hex6(c.rgb); o["name"] = c.name; }
   JsonArray l = d["locations"].to<JsonArray>(); for (auto& x : cfg.locations) l.add(x);
+  JsonArray co = d["colorOrder"].to<JsonArray>(); for (auto c : cfg.colorOrder) co.add(hex6(c));
 }
 template <typename T> static void getIf(JsonVariantConst v, T& dst) { if (!v.isNull()) dst = v.as<T>(); }
 static uint32_t hexToRgb(const String& h) { String x = h; x.replace("#", ""); return strtoul(x.c_str(), nullptr, 16) & 0xFFFFFF; }
@@ -597,6 +605,8 @@ static void cfgFromJson(JsonVariantConst d) {      // partial updates allowed: o
   if (d["customColors"].is<JsonArrayConst>()) { cfg.custCol.clear();
     for (JsonVariantConst o : d["customColors"].as<JsonArrayConst>()) { String hx = o["hex"] | ""; String n = o["name"] | "";
       if (hx.length() >= 6) cfg.custCol.push_back({ hexToRgb(hx), n.length() ? n : "#" + hx }); } }
+  if (d["colorOrder"].is<JsonArrayConst>()) { cfg.colorOrder.clear();
+    for (JsonVariantConst v : d["colorOrder"].as<JsonArrayConst>()) cfg.colorOrder.push_back(hexToRgb(v.as<String>())); }
   if (d["locations"].is<JsonArrayConst>()) { cfg.locations.clear();
     for (JsonVariantConst v : d["locations"].as<JsonArrayConst>()) { String x = v.as<String>(); x.trim(); if (x.length()) cfg.locations.push_back(x); } }
   cfg.bright = constrain(cfg.bright, 5, 255); cfg.dimLevel = constrain(cfg.dimLevel, 0, 255); cfg.vol = constrain(cfg.vol, 0, 255);
@@ -1103,12 +1113,16 @@ input[type=range]{width:100%}button{padding:8px 14px;margin:8px 6px 0 0;font-siz
 <p class=note>SpoolDial tries the new network for 20 s. If it connects, the old one is forgotten; if not, it goes back.
 The page then moves to the new address (on the Dial's screen, or http://NAME.local).</p></details>
 <div id=sections></div>
-<details><summary>Lists</summary>
-<label>Materials: name, min temp, max temp (one per line)</label><textarea id=lmats rows=8></textarea>
-<label>Brands: name, empty spool weight in g (one per line)</label><textarea id=lbrands rows=8></textarea>
-<label>Built-in colours (untick to hide)</label><div id=lhide class=chk></div>
-<label>Your colours: HEX, name (one per line)</label><textarea id=lcust rows=3 placeholder="FF8800, Safety orange"></textarea>
-<label>Spool locations (one per line)</label><textarea id=llocs rows=4></textarea><button onclick=saveLists()>Save lists</button></details>
+<details><summary>Lists</summary><p class=note>Use the arrows to change the order (it is the order on the Dial). Save when done.</p>
+<b>Materials</b> <span class=note>name, min / max print temperature</span><div id=emats></div>
+<button onclick="addRow('mats')">+ Material</button><button onclick="resetList('mats')">Default list</button>
+<p><b>Brands</b> <span class=note>name, empty spool weight (g)</span></p><div id=ebrands></div>
+<button onclick="addRow('brands')">+ Brand</button><button onclick="resetList('brands')">Default list</button>
+<p><b>Colours</b> <span class=note>untick to hide</span></p><div id=ecols></div>
+<div class=row><input type=color id=ncol value="#ff8800" style="flex:0 0 50px"><input type=text id=ncoln placeholder="name"><button onclick=addCol()>+ Colour</button></div>
+<button onclick="resetList('cols')">Default order</button>
+<p><b>Spool locations</b></p><div id=elocs></div><button onclick="addRow('locs')">+ Location</button>
+<p><button onclick=saveLists()>Save lists</button></p></details>
 <details><summary>Scale calibration</summary><p class=note>1. Empty the cradle and press Zero. 2. Put a known weight on it, enter it, press Calibrate.</p>
 <div class=row><button onclick="act('zero')">Zero</button><input type=number id=known placeholder="known weight, g"><button onclick="act('cal&g='+known.value)">Calibrate</button></div></details>
 <details><summary>Updates &amp; maintenance</summary><p id=fw class=note></p>
@@ -1124,8 +1138,8 @@ const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimA
 ["screen.dimLevel","Dimmed brightness","range",0,255],["screen.offAfter","Screen off after (seconds, 0 = never)","num"],["screen.rot180","Rotate the screen 180°","bool"]]],
 ["Sound",[["sound.on","Sound","bool"],["sound.vol","Volume","range",0,255],["sound.dial","Dial clicks","bool"],["sound.touch","Touch sounds","bool"],["sound.tag","Tag sounds","bool"]]],
 ["Device",[["name","Device name (also sets NAME.local and the phone-setup network)","text"]]],
-["Defaults",[["defaults.useAtStart","Start with these (otherwise the last used)","bool"],["defaults.mat","Default type","text"],
-["defaults.brand","Default brand","text"],["defaults.color","Default colour (hex)","text"],["defaults.readReplaces","Reading a tag replaces the selection (off = only shows it)","bool"]]],
+["Defaults",[["defaults.useAtStart","Start with these (otherwise the last used)","bool"],["defaults.mat","Default type","list","mats"],
+["defaults.brand","Default brand","list","brands"],["defaults.color","Default colour","list","colors"],["defaults.readReplaces","Reading a tag replaces the selection (off = only shows it)","bool"]]],
 ["Tags",[["tags.autoRead","Read tags automatically when placed","bool"],["tags.weight","Write remaining weight","bool"],["tags.spool","Write Spoolman spool #","bool"],
 ["tags.temps","Write print temperatures","bool"],["tags.protect","Protect written tags (press WRITE twice to overwrite)","bool"],["tags.batch","Batch mode","bool"]]],
 ["Scale",[["scale.unit","Units","sel",["grams","kg","% left"]],["scale.fullNet","Full spool net weight, g (for %)","num"]]],
@@ -1139,23 +1153,40 @@ const g=(o,k)=>k.split('.').reduce((a,b)=>a&&a[b],o);
 function s(o,k,v){const p=k.split('.');let a=o;for(let i=0;i<p.length-1;i++)a=a[p[i]]=a[p[i]]||{};a[p[p.length-1]]=v}
 function msg(t,ok){$('msg').innerHTML='<span class='+(ok?'ok':'bad')+'>'+t+'</span>';setTimeout(()=>$('msg').innerHTML='',6000)}
 async function j(u,o){const r=await fetch(u,o);const t=await r.text();try{return JSON.parse(t)}catch(e){return{msg:t}}}
+function listOpts(k){if(k=='mats')return C.materials.map(m=>[m.name,m.name]);if(k=='brands')return C.brands.map(b=>[b.name,b.name]);
+let L=C.builtinColors.filter(c=>!C.hiddenColors.includes(c.hex)).concat(C.customColors);const o=C.colorOrder;
+if(o.length)L.sort((a,b)=>(o.indexOf(a.hex)+1||999)-(o.indexOf(b.hex)+1||999));return L.map(c=>[c.hex,c.name])}
 function build(){let h='';SEC.forEach((x,si)=>{h+='<details><summary>'+x[0]+'</summary>';x[1].forEach(f=>{const id='f_'+f[0];const v=g(C,f[0]);
 if(f[2]=='bool')h+='<label><input type=checkbox id="'+id+'" '+(v?'checked':'')+'> '+f[1]+'</label>';
 else if(f[2]=='range')h+='<label>'+f[1]+' <span id="'+id+'_v">'+v+'</span></label><input type=range min='+f[3]+' max='+f[4]+' id="'+id+'" value="'+v+'" oninput="'+id.replace(/\./g,'\\.')+'_v.textContent=this.value">';
+else if(f[2]=='list'){const o=listOpts(f[3]);h+='<label>'+f[1]+'</label><select id="'+id+'">'+o.map(x=>'<option value="'+esc(x[0])+'"'+(String(x[0]).toUpperCase()==String(v).toUpperCase()?' selected':'')+'>'+x[1]+'</option>').join('')+'</select>'}
 else if(f[2]=='sel')h+='<label>'+f[1]+'</label><select id="'+id+'">'+f[3].map((o,i)=>'<option value='+i+(v==i?' selected':'')+'>'+o+'</option>').join('')+'</select>';
 else h+='<label>'+f[1]+'</label><input type='+(f[2]=='num'?'number':f[2]=='pass'?'password':'text')+' id="'+id+'" value="'+(f[2]=='pass'?'':(v??''))+'"'+(f[2]=='pass'?' placeholder="(unchanged)"':'')+'>'});
 h+='<button onclick="saveSec('+si+')">Save</button></details>'});$('sections').innerHTML=h}
 async function saveSec(si){const o={};SEC[si][1].forEach(f=>{const e=document.getElementById('f_'+f[0]);let v=f[2]=='bool'?e.checked:e.value;
 if(f[2]=='num'||f[2]=='range'||f[2]=='sel')v=Number(v);if(f[2]=='pass'&&!v)return;s(o,f[0],v)});
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Saved',!r.err);load()}
-function fillLists(){$('lmats').value=C.materials.map(m=>m.name+', '+m.tmin+', '+m.tmax).join('\n');
-$('lbrands').value=C.brands.map(b=>b.name+', '+b.spool_g).join('\n');$('lcust').value=C.customColors.map(c=>c.hex+', '+c.name).join('\n');
-$('llocs').value=C.locations.join('\n');$('lhide').innerHTML=C.builtinColors.map(c=>'<label><input type=checkbox data-h="'+c.hex+'" '+(C.hiddenColors.includes(c.hex)?'':'checked')+'><span class=sw style="background:#'+c.hex+'"></span>'+c.name+'</label>').join('')}
-async function saveLists(){const L=t=>$(t).value.split('\n').map(x=>x.trim()).filter(x=>x);const o={
-materials:L('lmats').map(l=>{const p=l.split(',');return{name:p[0].trim(),tmin:+(p[1]||0),tmax:+(p[2]||0)}}),
-brands:L('lbrands').map(l=>{const p=l.split(',');return{name:p[0].trim(),spool_g:+(p[1]||0)}}),
-customColors:L('lcust').map(l=>{const p=l.split(',');return{hex:p[0].trim().replace('#',''),name:(p[1]||'').trim()}}),
-locations:L('llocs'),hiddenColors:[...document.querySelectorAll('#lhide input')].filter(e=>!e.checked).map(e=>e.dataset.h)};
+let E={};
+const esc=v=>String(v??'').replace(/"/g,'&quot;');
+const FIELDS={mats:[['name','text',''],['tmin','number','60px'],['tmax','number','60px']],brands:[['name','text',''],['spool_g','number','70px']],locs:[['v','text','']]};
+function draw(k){const L=E[k],d=$(k=='cols'?'ecols':'e'+k);d.innerHTML=L.map((r,i)=>'<div class=row style="margin:3px 0">'+
+(k=='cols'?'<input type=checkbox style="flex:0 0 20px" '+(r.hidden?'':'checked')+' onchange="E.cols['+i+'].hidden=!this.checked"><span class=sw style="flex:0 0 14px;background:#'+r.hex+'"></span>'+
+(r.custom?'<input type=text value="'+esc(r.name)+'" oninput="E.cols['+i+'].name=this.value">':'<span>'+r.name+'</span>'):
+FIELDS[k].map(f=>'<input type='+f[1]+' value="'+esc(r[f[0]])+'" style="'+(f[2]?'flex:0 0 '+f[2]:'')+'" oninput="E.'+k+'['+i+'].'+f[0]+'=this.value">').join(''))+
+'<button style="flex:0 0 34px;margin:0;padding:6px" onclick="mv(\''+k+'\','+i+',-1)">&#9650;</button><button style="flex:0 0 34px;margin:0;padding:6px" onclick="mv(\''+k+'\','+i+',1)">&#9660;</button>'+
+((k!='cols'||r.custom)?'<button style="flex:0 0 34px;margin:0;padding:6px" onclick="E.'+k+'.splice('+i+',1);draw(\''+k+'\')">&#10005;</button>':'<span style="flex:0 0 34px"></span>')+'</div>').join('')}
+function mv(k,i,d){const L=E[k],j=i+d;if(j<0||j>=L.length)return;[L[i],L[j]]=[L[j],L[i]];draw(k)}
+function addRow(k){E[k].push(k=='mats'?{name:'',tmin:0,tmax:0}:k=='brands'?{name:'',spool_g:0}:{v:''});draw(k)}
+function addCol(){const h=$('ncol').value.replace('#','').toUpperCase();E.cols.push({hex:h,name:$('ncoln').value||'#'+h,custom:1,hidden:0});draw('cols')}
+function colsDefault(){return C.builtinColors.map(c=>({hex:c.hex,name:c.name,custom:0,hidden:C.hiddenColors.includes(c.hex)?1:0})).concat(C.customColors.map(c=>({hex:c.hex,name:c.name,custom:1,hidden:0})))}
+function resetList(k){if(k=='mats')E.mats=C.defaultMaterials.map(x=>({...x}));if(k=='brands')E.brands=C.defaultBrands.map(x=>({...x}));
+if(k=='cols'){const cur={};E.cols.forEach(c=>cur[c.hex]=c);E.cols=colsDefault().map(c=>cur[c.hex]||c).concat(E.cols.filter(c=>c.custom&&!C.customColors.some(x=>x.hex==c.hex)))}draw(k)}
+function fillLists(){E.mats=C.materials.map(x=>({...x}));E.brands=C.brands.map(x=>({...x}));E.locs=C.locations.map(v=>({v}));
+let cols=colsDefault();if(C.colorOrder.length){const o=[];C.colorOrder.forEach(h=>{const c=cols.find(x=>x.hex==h);if(c)o.push(c)});cols.forEach(c=>{if(!o.includes(c))o.push(c)});cols=o}
+E.cols=cols;['mats','brands','locs','cols'].forEach(draw)}
+async function saveLists(){const o={materials:E.mats.filter(m=>m.name.trim()).map(m=>({name:m.name.trim(),tmin:+m.tmin||0,tmax:+m.tmax||0})),
+brands:E.brands.filter(b=>b.name.trim()).map(b=>({name:b.name.trim(),spool_g:+b.spool_g||0})),locations:E.locs.map(l=>l.v.trim()).filter(x=>x),
+customColors:E.cols.filter(c=>c.custom).map(c=>({hex:c.hex,name:c.name})),hiddenColors:E.cols.filter(c=>c.hidden&&!c.custom).map(c=>c.hex),colorOrder:E.cols.map(c=>c.hex)};
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Lists saved',!r.err);load()}
 async function load(){C=await j('/api/cfg');$('title').textContent=C.name;document.title=C.name;build();fillLists();
 $('fw').textContent='Firmware v'+C.fw+(C.updErr?' - last update error: '+C.updErr:'');const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
@@ -1192,6 +1223,10 @@ static void webCfgGet() {
   AUTH; JsonDocument d; cfgToJson(d, false);
   JsonArray b = d["builtinColors"].to<JsonArray>();
   for (int i = 0; i < N_BUILTIN_SW; i++) { JsonObject o = b.add<JsonObject>(); o["hex"] = hex6(BUILTIN_SW[i].rgb); o["name"] = BUILTIN_SW[i].name; }
+  JsonArray dm = d["defaultMaterials"].to<JsonArray>();
+  for (auto& m : DEF_MATS) { JsonObject o = dm.add<JsonObject>(); o["name"] = m.name; o["tmin"] = m.tmin; o["tmax"] = m.tmax; }
+  JsonArray db = d["defaultBrands"].to<JsonArray>();
+  for (auto& b : DEF_BRANDS) { JsonObject o = db.add<JsonObject>(); o["name"] = b.name; o["spool_g"] = b.tare; }
   JsonObject w = d["wifi"].to<JsonObject>(); w["ssid"] = wifiUp() ? WiFi.SSID() : wifiSsid;
   w["ip"] = wifiUp() ? WiFi.localIP().toString() : ""; w["note"] = netNote;
   d["updErr"] = prefs.getString("upderr", "");
@@ -1370,10 +1405,24 @@ static void rowGeom(int i, int& x, int& y, int& w, int& h) {
 static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = READ, 1 = WRITE
   y = nRows() == 4 ? 194 : 192; h = 28; w = 62; x = k == 0 ? 56 : 122;
 }
+// Wi-Fi symbol: green = connected, yellow = connecting / trying a network, red = problem
+static uint32_t wifiDownSince = 0;
+static uint16_t wifiColor() {
+  wl_status_t st = WiFi.status();
+  if (st == WL_CONNECTED) { wifiDownSince = 0; return TFT_GREEN; }
+  if (wifiTrying) return TFT_YELLOW;
+  if (!wifiSsid.length() || st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) return TFT_RED;
+  if (!wifiDownSince) wifiDownSince = millis();
+  return millis() - wifiDownSince > 30000 ? TFT_RED : TFT_YELLOW;
+}
+static void drawWifiIcon(int x, int y, uint16_t col) {   // (x, y) = bottom point of the fan
+  canvas.fillCircle(x, y - 1, 2, col);
+  for (int r = 6; r <= 14; r += 4) canvas.fillArc(x, y, r, r - 2, 225, 315, col);
+}
 static void drawNetBadge() {
-  canvas.fillCircle(170, 23, 4, wifiUp() ? TFT_GREENYELLOW : TFT_ORANGE);
+  drawWifiIcon(171, 31, wifiColor());
   if (smOn) { canvas.setFont(&fonts::Font0); canvas.setTextDatum(middle_left);
-    canvas.setTextColor(smBusy() ? TFT_CYAN : (smReachable ? (offQ.empty() ? TFT_GREENYELLOW : TFT_ORANGE) : C_DIM)); canvas.drawString("SM", 177, 23);
+    canvas.setTextColor(smBusy() ? TFT_CYAN : (smReachable ? (offQ.empty() ? TFT_GREENYELLOW : TFT_ORANGE) : C_DIM)); canvas.drawString("SM", 185, 23);
     canvas.setTextDatum(middle_center); }
 }
 static String spoolLabel() { return smBusy() ? String("...") : selSpool >= 0 ? "#" + String(selSpool) : String("none"); }
@@ -1562,6 +1611,7 @@ static String listSub(int i) {
   if (ui == UI_SETGRP && i < G_COUNTS[curGroup]) return itemValue(curGroup, i);
   if (ui == UI_PICK_MAT && MATERIALS[i].tmin > 0) return String(MATERIALS[i].tmin) + "-" + String(MATERIALS[i].tmax) + " C";
   if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
+  if (ui == UI_PICK_BRAND) { float t = tareForName(BRANDS[i]); return t > 0 ? "empty spool " + String((int)roundf(t)) + " g" : String("empty spool: not set"); }
   return "";
 }
 static int listCurrent() { return ui == UI_PICK_MAT ? selMat : ui == UI_PICK_BRAND ? selBrand : -1; }
@@ -2319,6 +2369,7 @@ void loop() {
                 if (smOn) { smQueue(J_PING, -1, "", 0, true); if (cfg.smLists || cfg.smTares) pendingLists = true; } }
     }
     if (ui == UI_AP || ui == UI_SETGRP) needDraw = true;
+    static uint16_t lastWc = 0; uint16_t wc = wifiColor(); if (wc != lastWc) { lastWc = wc; needDraw = true; }
   }
   if (pendingLists && smOn && !jobPending && !resReady && wifiUp()) { if (smQueue(J_LISTS, -1, "", 0, true)) pendingLists = false; }
   bool st = now < statusUntil, fl = now < flashUntil, se = now < seenUntil;
