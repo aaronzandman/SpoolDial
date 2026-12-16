@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.7.1"
+#define FW_VERSION "1.7.2"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -772,13 +772,14 @@ static long verNum(String v) {                    // "v1.6.0" -> 10600
 static void checkUpdate(SmResult& r) {
   NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN);
   HTTPClient h; h.setTimeout(8000); h.setUserAgent("SpoolDial/" FW_VERSION);
+  h.useHTTP10(true);                      // no chunked replies (GitHub sends them to HTTP/1.1 clients)
   if (!h.begin(cl, "https://api.github.com/repos/" UPDATE_REPO "/releases/latest")) { r.err = "Update check failed"; return; }
   int code = h.GET();
   if (code != 200) { r.err = code == 404 ? "No releases published yet" : "Update check error " + String(code); h.end(); return; }
   JsonDocument f; f["tag_name"] = true; f["assets"][0]["name"] = true; f["assets"][0]["browser_download_url"] = true;
-  JsonDocument d; DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(f));
-  h.end();
-  if (e) { r.err = "Update info unreadable"; return; }
+  String body = h.getString(); h.end();
+  JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
+  if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
   r.newVer = String((const char*)(d["tag_name"] | ""));
   for (JsonObject a : d["assets"].as<JsonArray>())
     if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
@@ -887,7 +888,7 @@ static void runJob(const SmJob& j, SmResult& r) {
       return;
     }
     case J_FINDTAG: {                                       // which spool has this tag ID?
-      HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000);
+      HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000); h.useHTTP10(true);
       if (!h.begin(smBase() + "/spool?limit=1000")) { r.err = "Spoolman not reachable"; return; }
       code = h.GET();
       if (code != 200) { h.end(); r.err = netErr(code, "search"); r.unreachable = code < 0; return; }
@@ -902,7 +903,7 @@ static void runJob(const SmJob& j, SmResult& r) {
     case J_LIST: {                                          // recent spools (mode 0) or matching the selection (mode 1)
       String qs = "/spool?sort=last_used:desc,id:desc&limit=15";
       if (j.mode == 1) { qs += "&filament.material=" + urlEnc(j.mat); if (!j.brand.equalsIgnoreCase("Generic")) qs += "&filament.vendor.name=" + urlEnc(j.brand); }
-      HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000);
+      HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000); h.useHTTP10(true);
       if (!h.begin(smBase() + qs)) { r.err = "Spoolman not reachable"; return; }
       code = h.GET();
       if (code != 200) { h.end(); r.err = netErr(code, "list"); r.unreachable = code < 0; return; }
