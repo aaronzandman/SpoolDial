@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.7.0"
+#define FW_VERSION "1.7.1"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -2130,6 +2130,11 @@ void setup() {
   canvas.drawString(cfg.name, 120, 105);
   canvas.setFont(&fonts::Font2); canvas.setTextColor(TFT_DARKGREY);
   canvas.drawString("v" FW_VERSION, 120, 135);
+  if (prefs.getString("lastfw", "") != FW_VERSION) {        // first start after an update: say so
+    String prev = prefs.getString("lastfw", "");
+    if (prev.length()) { canvas.setTextColor(TFT_GREENYELLOW); canvas.drawString("updated from v" + prev, 120, 156); }
+    prefs.putString("lastfw", FW_VERSION);
+  }
   canvas.pushSprite(0, 0);
 
   rfidInt.begin();
