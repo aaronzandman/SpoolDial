@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.8.0"
+#define FW_VERSION "1.8.1"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -1407,20 +1407,22 @@ static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = READ, 
 }
 // Wi-Fi symbol: green = connected, yellow = connecting / trying a network, red = problem
 static uint32_t wifiDownSince = 0;
+static const uint16_t WIFI_YELLOW = 0xFE60;            // warm yellow (255,204,0): clearly not green
 static uint16_t wifiColor() {
   wl_status_t st = WiFi.status();
   if (st == WL_CONNECTED) { wifiDownSince = 0; return TFT_GREEN; }
-  if (wifiTrying) return TFT_YELLOW;
+  if (wifiTrying) return WIFI_YELLOW;
   if (!wifiSsid.length() || st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) return TFT_RED;
   if (!wifiDownSince) wifiDownSince = millis();
-  return millis() - wifiDownSince > 30000 ? TFT_RED : TFT_YELLOW;
+  return millis() - wifiDownSince > 30000 ? TFT_RED : WIFI_YELLOW;
 }
 static void drawWifiIcon(int x, int y, uint16_t col) {   // (x, y) = bottom point of the fan
   canvas.fillCircle(x, y - 1, 2, col);
   for (int r = 6; r <= 14; r += 4) canvas.fillArc(x, y, r, r - 2, 225, 315, col);
 }
 static void drawNetBadge() {
-  drawWifiIcon(171, 31, wifiColor());
+  uint16_t wc = wifiColor();
+  if (wc != WIFI_YELLOW || (millis() / 500) % 2 == 0) drawWifiIcon(171, 31, wc);   // yellow flashes while connecting
   if (smOn) { canvas.setFont(&fonts::Font0); canvas.setTextDatum(middle_left);
     canvas.setTextColor(smBusy() ? TFT_CYAN : (smReachable ? (offQ.empty() ? TFT_GREENYELLOW : TFT_ORANGE) : C_DIM)); canvas.drawString("SM", 185, 23);
     canvas.setTextDatum(middle_center); }
@@ -2372,6 +2374,8 @@ void loop() {
     static uint16_t lastWc = 0; uint16_t wc = wifiColor(); if (wc != lastWc) { lastWc = wc; needDraw = true; }
   }
   if (pendingLists && smOn && !jobPending && !resReady && wifiUp()) { if (smQueue(J_LISTS, -1, "", 0, true)) pendingLists = false; }
+  static uint32_t lastBlink = 0;
+  if (ui == UI_HOME && now - lastBlink >= 500 && wifiColor() == WIFI_YELLOW) { lastBlink = now; needDraw = true; }
   bool st = now < statusUntil, fl = now < flashUntil, se = now < seenUntil;
   if (st != lastStatus || fl != lastFlash || se != lastSeen) { lastStatus = st; lastFlash = fl; lastSeen = se; needDraw = true; }
   if (dirty && now - lastChange > 3000) { saveSel(); dirty = false; }
