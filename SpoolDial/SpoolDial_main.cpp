@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.7.3"
+#define FW_VERSION "1.7.4"
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -705,7 +705,7 @@ static void netApply() {                 // (re)start Wi-Fi to match the setting
 // ---- Spoolman worker
 // One job at a time runs in its own FreeRTOS task on core 0; the main loop picks up the result.
 enum JobType { J_NONE, J_FETCH, J_MEASURE, J_CREATE, J_PING, J_UPDCHECK, J_LIST, J_FINDTAG, J_SETTAG,
-               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH };
+               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH, J_INSTALL };
 struct SmJob { JobType type = J_NONE; int id = -1; float gross = 0; float tare = 0; String mat, brand, col, colName, str;
                int mode = 0; std::vector<std::pair<int, float>> pend; };
 struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location;
@@ -714,6 +714,7 @@ struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -
                   std::vector<String> vNames; std::vector<float> vTares; std::vector<String> mats;   // Spoolman lists
                   std::vector<std::pair<int, float>> failed; int done = 0; bool unreachable = false; };
 static SmJob job; static SmResult res;
+static void runInstall(const SmJob& j, SmResult& r); static void installDone(const SmResult& r);
 static volatile bool jobPending = false, resReady = false;
 static const char* TAG_FIELD = "spooldial_tag";
 static int pendingArchive = -1, pendingFetch = -1, pendingTag = -1;   // follow-up jobs, queued when the worker is free
@@ -808,6 +809,7 @@ static void runJob(const SmJob& j, SmResult& r) {
   r = SmResult(); r.type = j.type; r.forced = j.id == 1 && j.type == J_UPDCHECK; r.mode = j.mode; r.id = j.id;
   if (!wifiUp()) { r.err = "Wi-Fi not connected"; r.unreachable = true; return; }
   if (j.type == J_UPDCHECK) { checkUpdate(r); return; }
+  if (j.type == J_INSTALL) { runInstall(j, r); return; }
   JsonDocument d; int code;
   switch (j.type) {
     case J_PING:
@@ -1012,6 +1014,7 @@ static void smPoll() {                   // main loop: pick up a finished job
     installUpdate(r.newVer, r.binUrl);
     return;
   }
+  if (r.type == J_INSTALL) { installDone(r); return; }
   if (r.type == J_MEASURE || r.type == J_FLUSH) for (auto& p : r.failed) offQAdd(p.first, p.second);
   if (r.type == J_FLUSH) {
     std::vector<std::pair<int, float>> keep;
@@ -1316,7 +1319,7 @@ static void apStop() {
 // Lists: turn or tap to move, press or tap the middle to choose. Hold the dial = back.
 // Hold the dial on the home screen = Settings.
 enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_SETGRP, UI_TEXT, UI_SCAN, UI_AP,
-              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM };
+              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING };
 static UiMode ui = UI_HOME;
 static int homeCur = 0;
 static int pickCursor = 0;
@@ -2089,24 +2092,57 @@ static void drawUpd(const String& l1, const String& l2, int pct) {
     canvas.drawString(String(pct) + " %", 120, 166); }
   canvas.pushSprite(0, 0);
 }
+// The download runs in the worker task (bigger stack), with the screen buffer freed and the web
+// server stopped first, so the TLS connection has plenty of memory. Up to 3 attempts.
+static volatile bool updating = false;
+static void drawUpdDirect(const String& l1, const String& l2) {
+  auto& D = M5Dial.Display;
+  D.fillScreen(TFT_BLACK); D.setTextDatum(middle_center);
+  D.setFont(&fonts::FreeSansBold9pt7b); D.setTextColor(TFT_WHITE, TFT_BLACK); D.drawString(l1, 120, 90);
+  D.setFont(&fonts::Font2); D.setTextColor(C_DIM, TFT_BLACK); D.drawString(l2, 120, 116);
+}
+static void updProgress(int pct) {
+  auto& D = M5Dial.Display;
+  D.drawRoundRect(40, 136, 160, 14, 7, 0x4208); D.fillRoundRect(42, 138, max(8, 156 * pct / 100), 10, 5, TFT_GREENYELLOW);
+  D.setFont(&fonts::Font2); D.setTextColor(C_DIM, TFT_BLACK); D.setTextDatum(middle_center);
+  D.fillRect(90, 158, 60, 16, TFT_BLACK); D.drawString(String(pct) + " %", 120, 166);
+}
 static void installUpdate(const String& ver, const String& url) {
-  drawUpd("Updating to " + ver, "keep the Dial powered", 0);
+  updating = true; ui = UI_UPDATING;
+  if (web) web->stop();
+  MDNS.end();
+  canvas.deleteSprite();                                 // frees 115 KB for the TLS download
+  M5Dial.Display.setBrightness(cfg.bright); screenAsleep = screenDim = false;
+  drawUpdDirect("Updating to " + ver, "keep the Dial powered");
+  updProgress(0);
   beep(2400, 60);
-  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN);
+  job = SmJob(); job.type = J_INSTALL; job.str = url; job.mat = ver;
+  jobPending = true;
+}
+static void runInstall(const SmJob& j, SmResult& r) {
+  static int lastPct; lastPct = -1;
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpUpdate.rebootOnUpdate(false);
-  static int lastPct = -1; lastPct = -1;
   httpUpdate.onProgress([](int cur, int total) {
     int pct = total > 0 ? (int)(100LL * cur / total) : 0;
-    if (pct != lastPct) { lastPct = pct; canvas.fillRect(40, 134, 160, 40, TFT_BLACK);
-      canvas.drawRoundRect(40, 136, 160, 14, 7, 0x4208); canvas.fillRoundRect(42, 138, max(8, 156 * pct / 100), 10, 5, TFT_GREENYELLOW);
-      canvas.setTextColor(C_DIM); canvas.setFont(&fonts::Font2); canvas.drawString(String(pct) + " %", 120, 166); canvas.pushSprite(0, 0); }
+    if (pct != lastPct) { lastPct = pct; updProgress(pct); }
   });
-  t_httpUpdate_return r = httpUpdate.update(cl, url);
-  if (r == HTTP_UPDATE_OK) {
-    drawUpd("Updated to " + ver, "restarting...", 100); beep(3200, 120); delay(1200); ESP.restart();
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(20);
+    t_httpUpdate_return u = httpUpdate.update(cl, j.str);
+    if (u == HTTP_UPDATE_OK) { r.ok = true; return; }
+    r.err = httpUpdate.getLastErrorString() + " (" + String(httpUpdate.getLastError()) + ", heap " +
+            String(ESP.getFreeHeap() / 1024) + "k/" + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024) + "k)";
+    vTaskDelay(pdMS_TO_TICKS(1500));
   }
-  setStatus("Update failed: " + httpUpdate.getLastErrorString(), 0xFF5050, 8000);
+}
+static void installDone(const SmResult& r) {
+  if (r.ok) { drawUpdDirect("Updated to " + job.mat, "restarting..."); updProgress(100); beep(3200, 120); delay(1200); ESP.restart(); }
+  updating = false;
+  canvas.createSprite(240, 240);
+  if (web) web->begin();
+  ui = UI_HOME; colorPrev = -1;
+  setStatus("Update failed: " + r.err, 0xFF5050, 15000);
   beep(500, 300); needDraw = true;
 }
 
@@ -2185,6 +2221,7 @@ static bool screenWake() {
 
 void loop() {
   M5Dial.update();
+  if (ui == UI_UPDATING) { smPoll(); delay(20); return; }   // download running in the worker task
   bool swallow = screenWake();
   if (!swallow) switch (ui) {
     case UI_HOME: handleHome(); break;
