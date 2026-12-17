@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.8.2"
+#define FW_VERSION "0.9.0"      // 0.x = beta; 1.0.0 = first release candidate; "1.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -91,7 +91,7 @@ struct Cfg {
   bool smOn = false; String smUrl = "http://"; bool smAutoSend = true, smArchivedNew = false, smTagField = true;
   bool smLists = false, smTares = false; String smLocation = ""; int smMismatch = 50, smArchiveBelow = 0;
   // updates / security
-  bool autoUpdate = true; String webPass = "", apPass = "spooldial";
+  bool autoUpdate = true; bool beta = false; String webPass = "", apPass = "spooldial";
   // lists
   std::vector<Material> mats; std::vector<String> brands; std::vector<float> tares;   // tares[i] for brands[i]
   std::vector<uint32_t> hideCol; std::vector<Swatch> custCol; std::vector<String> locations;
@@ -561,7 +561,7 @@ static void cfgToJson(JsonDocument& d, bool withSecrets) {
   sm["autoSend"] = cfg.smAutoSend; sm["archivedNew"] = cfg.smArchivedNew; sm["tagField"] = cfg.smTagField;
   sm["lists"] = cfg.smLists; sm["tares"] = cfg.smTares; sm["location"] = cfg.smLocation;
   sm["mismatch"] = cfg.smMismatch; sm["archiveBelow"] = cfg.smArchiveBelow;
-  d["autoUpdate"] = cfg.autoUpdate;
+  d["autoUpdate"] = cfg.autoUpdate; d["beta"] = cfg.beta;
   if (withSecrets) { d["webPass"] = cfg.webPass; d["apPass"] = cfg.apPass; }
   JsonArray m = d["materials"].to<JsonArray>();
   for (auto& x : cfg.mats) { JsonObject o = m.add<JsonObject>(); o["name"] = x.name; o["tmin"] = x.tmin; o["tmax"] = x.tmax; }
@@ -591,7 +591,7 @@ static void cfgFromJson(JsonVariantConst d) {      // partial updates allowed: o
   getIf(sm["autoSend"], cfg.smAutoSend); getIf(sm["archivedNew"], cfg.smArchivedNew); getIf(sm["tagField"], cfg.smTagField);
   getIf(sm["lists"], cfg.smLists); getIf(sm["tares"], cfg.smTares); getIf(sm["location"], cfg.smLocation);
   getIf(sm["mismatch"], cfg.smMismatch); getIf(sm["archiveBelow"], cfg.smArchiveBelow);
-  getIf(d["autoUpdate"], cfg.autoUpdate);
+  getIf(d["autoUpdate"], cfg.autoUpdate); getIf(d["beta"], cfg.beta);
   if (!d["webPass"].isNull()) cfg.webPass = d["webPass"].as<String>();
   if (!d["apPass"].isNull() && d["apPass"].as<String>().length() >= 8) cfg.apPass = d["apPass"].as<String>();
   if (d["materials"].is<JsonArrayConst>()) { cfg.mats.clear();
@@ -774,26 +774,59 @@ static void readSpool(JsonDocument& d, SmResult& r) {
 }
 
 // ---- firmware updates from GitHub releases (tag vX.Y.Z with an asset named SpoolDial.bin)
-static long verNum(String v) {                    // "v1.6.0" -> 10600
+// Two channels:
+//   release (default): the newest GitHub release that is not marked pre-release (1.0.0 and later)
+//   beta (opt-in):     the newest release of any kind, pre-releases included (all 0.x, and x.y.z-beta.n)
+static long long verKey(String v) {               // "v1.2.3" > "v1.2.3-beta.4" > "v1.2.2"
   v.trim(); if (v.startsWith("v") || v.startsWith("V")) v.remove(0, 1);
-  int a = v.toInt(); int p = v.indexOf('.'); int b = p >= 0 ? v.substring(p + 1).toInt() : 0;
-  int q = p >= 0 ? v.indexOf('.', p + 1) : -1; int c = q >= 0 ? v.substring(q + 1).toInt() : 0;
-  return a * 10000L + b * 100L + c;
+  int dash = v.indexOf('-'); String core = dash >= 0 ? v.substring(0, dash) : v;
+  int a = core.toInt(); int p = core.indexOf('.'); int b = p >= 0 ? core.substring(p + 1).toInt() : 0;
+  int q = p >= 0 ? core.indexOf('.', p + 1) : -1; int c = q >= 0 ? core.substring(q + 1).toInt() : 0;
+  int pre = 999;                                  // a final release sorts after its own betas
+  if (dash >= 0) { String t = v.substring(dash + 1); int k = t.length(); while (k > 0 && isDigit(t[k - 1])) k--; pre = t.substring(k).toInt(); if (pre > 998) pre = 998; }
+  return ((a * 1000LL + b) * 1000LL + c) * 1000LL + pre;
 }
-static void checkUpdate(SmResult& r) {
+static String bareVer(String v) { v.trim(); if (v.startsWith("v") || v.startsWith("V")) v.remove(0, 1); return v; }
+static bool isBetaVer(const String& v) { String b = bareVer(v); return b.startsWith("0.") || b.indexOf('-') >= 0; }
+static String verLabel() { return String("v" FW_VERSION) + (isBetaVer(FW_VERSION) ? " beta" : ""); }
+
+static bool ghGet(const String& path, String& body, SmResult& r) {
   NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN);
   HTTPClient h; h.setTimeout(8000); h.setUserAgent("SpoolDial/" FW_VERSION);
   h.useHTTP10(true);                      // no chunked replies (GitHub sends them to HTTP/1.1 clients)
-  if (!h.begin(cl, "https://api.github.com/repos/" UPDATE_REPO "/releases/latest")) { r.err = "Update check failed"; return; }
+  if (!h.begin(cl, "https://api.github.com/repos/" UPDATE_REPO + path)) { r.err = "Update check failed"; return false; }
   int code = h.GET();
-  if (code != 200) { r.err = code == 404 ? "No releases published yet" : "Update check error " + String(code); h.end(); return; }
-  JsonDocument f; f["tag_name"] = true; f["assets"][0]["name"] = true; f["assets"][0]["browser_download_url"] = true;
-  String body = h.getString(); h.end();
-  JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
-  if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
-  r.newVer = String((const char*)(d["tag_name"] | ""));
-  for (JsonObject a : d["assets"].as<JsonArray>())
-    if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
+  if (code != 200) { r.err = code == 404 ? "No release published yet" : "Update check error " + String(code); h.end(); return false; }
+  body = h.getString(); h.end(); return true;
+}
+static void checkUpdate(SmResult& r, bool beta) {
+  String body;
+  if (!beta) {                                     // release channel: GitHub's "latest" never returns a pre-release
+    if (!ghGet("/releases/latest", body, r)) { if (r.err.startsWith("No release")) r.err = "No release candidate yet"; return; }
+    JsonDocument f; f["tag_name"] = true; f["assets"][0]["name"] = true; f["assets"][0]["browser_download_url"] = true;
+    JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
+    if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
+    r.newVer = String((const char*)(d["tag_name"] | ""));
+    for (JsonObject a : d["assets"].as<JsonArray>())
+      if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
+  } else {                                         // beta channel: newest of the recent releases, any kind
+    if (!ghGet("/releases?per_page=6", body, r)) return;
+    JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true;
+    f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
+    JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
+    body = String();
+    if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
+    long long best = -1;
+    for (JsonObject rel : d.as<JsonArray>()) {
+      if (rel["draft"] | false) continue;
+      String tag = String((const char*)(rel["tag_name"] | "")), url;
+      for (JsonObject a : rel["assets"].as<JsonArray>())
+        if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") url = String((const char*)(a["browser_download_url"] | ""));
+      if (!tag.length() || !url.length()) continue;
+      long long k = verKey(tag); if (k > best) { best = k; r.newVer = tag; r.binUrl = url; }
+    }
+    if (best < 0) { r.err = "No beta published yet"; return; }
+  }
   r.ok = r.newVer.length() > 0;
   if (!r.ok) r.err = "Update info unreadable";
 }
@@ -816,9 +849,9 @@ static String spoolEntryLabel(JsonObject s) {
 }
 
 static void runJob(const SmJob& j, SmResult& r) {
-  r = SmResult(); r.type = j.type; r.forced = j.id == 1 && j.type == J_UPDCHECK; r.mode = j.mode; r.id = j.id;
+  r = SmResult(); r.type = j.type; r.forced = j.id >= 1 && j.type == J_UPDCHECK; r.mode = j.mode; r.id = j.id;
   if (!wifiUp()) { r.err = "Wi-Fi not connected"; r.unreachable = true; return; }
-  if (j.type == J_UPDCHECK) { checkUpdate(r); return; }
+  if (j.type == J_UPDCHECK) { checkUpdate(r, j.mode == 1); return; }
   if (j.type == J_INSTALL) { runInstall(j, r); return; }
   JsonDocument d; int code;
   switch (j.type) {
@@ -1003,12 +1036,13 @@ static bool smQueue(JobType t, int id = -1, const String& str = "", int mode = 0
   return true;
 }
 static bool smBusy() { return jobPending; }
-static bool updQueue(bool forced) {               // the worker task does the network part
+static bool updQueue(bool forced, bool channelSwitch = false) {   // the worker task does the network part
   if (jobPending || resReady) { if (forced) setStatus("Busy - try again", 0xFFC040); return false; }
   if (!wifiUp()) { if (forced) setStatus("Update: Wi-Fi not connected", 0xFFC040); return false; }
-  job = SmJob(); job.type = J_UPDCHECK; job.id = forced ? 1 : 0;
+  job = SmJob(); job.type = J_UPDCHECK; job.id = channelSwitch ? 2 : forced ? 1 : 0; job.mode = cfg.beta ? 1 : 0;
   jobPending = true;
-  if (forced) setStatus("Checking for updates...", 0x60C0FF, 15000);
+  if (channelSwitch) setStatus(cfg.beta ? "Beta on - finding latest beta..." : "Beta off - finding latest release...", 0x60C0FF, 15000);
+  else if (forced) setStatus("Checking for updates...", 0x60C0FF, 15000);
   return true;
 }
 static void installUpdate(const String& ver, const String& url);
@@ -1026,8 +1060,14 @@ static void smPoll() {                   // main loop: pick up a finished job
   if (!resReady) return;
   SmResult r = res; resReady = false; needDraw = true;
   if (r.type == J_UPDCHECK) {
-    if (!r.ok) { if (r.forced) { setStatus(r.err, 0xFF5050, 5000); beep(600, 150); } return; }
-    if (verNum(r.newVer) <= verNum(FW_VERSION)) { if (r.forced) setStatus("Up to date (v" FW_VERSION ")", 0x40E060, 4000); return; }
+    bool sw = r.id == 2;                           // channel switch: go to that channel's newest, even if older
+    if (!r.ok) {
+      if (sw && r.err.startsWith("No release candidate")) { setStatus("No release yet - staying on " + verLabel(), 0xFFC040, 6000); return; }
+      if (r.forced) { setStatus(r.err, 0xFF5050, 5000); beep(600, 150); } return;
+    }
+    if (sw ? bareVer(r.newVer) == bareVer(FW_VERSION) : verKey(r.newVer) <= verKey(FW_VERSION)) {
+      if (r.forced) setStatus("Up to date (" + verLabel() + ")", 0x40E060, 4000); return;
+    }
     if (!r.binUrl.length()) { if (r.forced) setStatus(r.newVer + " has no SpoolDial.bin", 0xFF5050, 5000); return; }
     installUpdate(r.newVer, r.binUrl);
     return;
@@ -1157,7 +1197,7 @@ const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimA
 ["spoolman.mismatch","Flag weight differences above (g)","num"],["spoolman.archiveBelow","Archive automatically below (g, 0 = off)","num"],
 ["spoolman.lists","Use Spoolman's brands and materials","bool"],["spoolman.tares","Use Spoolman's empty-spool weights","bool"]]],
 ["Security",[["webPass","Password for this page (user: admin; empty = none)","pass"],["apPass","Phone-setup Wi-Fi password (8+ characters)","pass"]]],
-["Updates",[["autoUpdate","Update automatically (checks daily)","bool"]]]];
+["Updates",[["autoUpdate","Update automatically (checks daily)","bool"],["beta","Beta updates (test versions; turning this on or off installs that channel's newest now)","bool"]]]];
 const g=(o,k)=>k.split('.').reduce((a,b)=>a&&a[b],o);
 function s(o,k,v){const p=k.split('.');let a=o;for(let i=0;i<p.length-1;i++)a=a[p[i]]=a[p[i]]||{};a[p[p.length-1]]=v}
 function msg(t,ok){$('msg').innerHTML='<span class='+(ok?'ok':'bad')+'>'+t+'</span>';setTimeout(()=>$('msg').innerHTML='',6000)}
@@ -1172,7 +1212,7 @@ else if(f[2]=='list'){const o=listOpts(f[3]);h+='<label>'+f[1]+'</label><select 
 else if(f[2]=='sel')h+='<label>'+f[1]+'</label><select id="'+id+'">'+f[3].map((o,i)=>'<option value='+i+(v==i?' selected':'')+'>'+o+'</option>').join('')+'</select>';
 else h+='<label>'+f[1]+'</label><input type='+(f[2]=='num'?'number':f[2]=='pass'?'password':'text')+' id="'+id+'" value="'+(f[2]=='pass'?'':(v??''))+'"'+(f[2]=='pass'?' placeholder="(unchanged)"':'')+'>'});
 h+='<button onclick="saveSec('+si+')">Save</button></details>'});$('sections').innerHTML=h}
-async function saveSec(si){const o={};SEC[si][1].forEach(f=>{const e=document.getElementById('f_'+f[0]);let v=f[2]=='bool'?e.checked:e.value;
+async function saveSec(si){const b=document.getElementById('f_beta');if(b&&SEC[si][1].some(f=>f[0]=='beta')&&b.checked&&!C.beta&&!confirm('Turn on beta updates?\n\nBetas are test versions and may have bugs. SpoolDial will download and install the newest beta now, then keep updating to new betas.\n\nYou can turn beta off at any time; it then goes back to the newest release.')){b.checked=false;return}const o={};SEC[si][1].forEach(f=>{const e=document.getElementById('f_'+f[0]);let v=f[2]=='bool'?e.checked:e.value;
 if(f[2]=='num'||f[2]=='range'||f[2]=='sel')v=Number(v);if(f[2]=='pass'&&!v)return;s(o,f[0],v)});
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Saved',!r.err);load()}
 let E={};
@@ -1198,7 +1238,7 @@ brands:E.brands.filter(b=>b.name.trim()).map(b=>({name:b.name.trim(),spool_g:+b.
 customColors:E.cols.filter(c=>c.custom).map(c=>({hex:c.hex,name:c.name})),hiddenColors:E.cols.filter(c=>c.hidden&&!c.custom).map(c=>c.hex),colorOrder:E.cols.map(c=>c.hex)};
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Lists saved',!r.err);load()}
 async function load(){C=await j('/api/cfg');$('title').textContent=C.name;document.title=C.name;build();fillLists();
-$('fw').textContent='Firmware v'+C.fw+(C.updErr?' - last update error: '+C.updErr:'');const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
+$('fw').textContent='Firmware v'+C.fw+(C.fw.startsWith('0.')||C.fw.includes('-')?' beta':'')+(C.beta?' (beta updates on)':'')+(C.updErr?' - last update error: '+C.updErr:'');const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
 $('wssid').innerHTML='<option value="'+w.ssid+'">'+w.ssid+' (current)</option>';
 $('lloc').innerHTML=C.locations.map(l=>'<option>'+l+'</option>').join('');state()}
 async function state(){S=await j('/api/state');const sel=(id,arr,cur)=>{const e=$(id);if(document.activeElement==e)return;e.innerHTML=arr.map(x=>'<option'+(x==cur?' selected':'')+'>'+x+'</option>').join('')};
@@ -1245,7 +1285,9 @@ static void applyCfgChange() { buildLists(); if (cfg.smLists) smQueue(J_LISTS, -
 static void webCfgPost() {
   AUTH; JsonDocument d;
   if (deserializeJson(d, web->arg("plain"))) { sendMsg("Bad data", true); return; }
+  bool wasBeta = cfg.beta;
   cfgFromJson(d.as<JsonVariantConst>()); applyCfgChange();
+  if (cfg.beta != wasBeta) { updQueue(true, true); sendMsg(cfg.beta ? "Beta on - installing the newest beta (watch the Dial)" : "Beta off - going back to the newest release (watch the Dial)"); return; }
   sendMsg("Saved");
 }
 static void webState() {
@@ -1533,10 +1575,10 @@ static const Item G_ITEMS[G_COUNT][8] = {
   { {"Auto-read tags", K_TOGGLE}, {"Reading replaces selection", K_TOGGLE}, {"Write weight", K_TOGGLE},
     {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE} },
   { {"Units", K_CHOICE}, {"Zero scale", K_ACTION}, {"Full spool (g)", K_NUM}, {"Calibrate", K_INFO} },
-  { {"Auto update", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
+  { {"Auto update", K_TOGGLE}, {"Beta updates", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
   { {"Name", K_ACTION}, {"Lists, backup, security", K_INFO}, {"Restart", K_ACTION}, {"Factory reset", K_ACTION} },
 };
-static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 7, 4, 3, 4 };
+static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 7, 4, 4, 4 };
 static int curGroup = 0;
 static String hostName();
 
@@ -1568,7 +1610,7 @@ static String itemValue(int g, int i) {
     case G_SCALE: switch (i) {
       case 0: return cfg.unit == 0 ? "grams" : cfg.unit == 1 ? "kg" : "% left";
       case 1: return "tap to zero"; case 2: return String(cfg.fullNet); case 3: return "on the web page"; } break;
-    case G_UPDATES: switch (i) { case 0: return cfg.autoUpdate ? "Daily" : "Off"; case 1: return "tap to check"; case 2: return "v" FW_VERSION; } break;
+    case G_UPDATES: switch (i) { case 0: return cfg.autoUpdate ? "Daily" : "Off"; case 1: return onOff(cfg.beta); case 2: return "tap to check"; case 3: return verLabel(); } break;
     case G_DEVICE: switch (i) { case 0: return cfg.name; case 1: return "on the web page"; case 2: return ""; case 3: return "erases all settings"; } break;
   }
   return "";
@@ -1742,12 +1784,23 @@ static void drawAdjust() {
   canvas.pushSprite(0, 0);
 }
 
-static String confirmText; static void (*confirmFn)() = nullptr; static UiMode confirmBack = UI_HOME;
+static String confirmText, confirmNote; static void (*confirmFn)() = nullptr; static UiMode confirmBack = UI_HOME;
 static void drawConfirm() {
   canvas.fillSprite(TFT_BLACK); canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_ORANGE); canvas.drawString(confirmText, 120, 100);
+  int y = 100;
+  if (confirmNote.length()) {                    // longer explanation: title higher, note lines ('|' = new line)
+    canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_ORANGE); canvas.drawString(confirmText, 120, 52);
+    canvas.setFont(&fonts::Font2); canvas.setTextColor(TFT_WHITE);
+    int ly = 80, st = 0;
+    while (st <= (int)confirmNote.length()) {
+      int e = confirmNote.indexOf('|', st); if (e < 0) e = confirmNote.length();
+      canvas.drawString(confirmNote.substring(st, e), 120, ly); ly += 18; st = e + 1;
+    }
+    y = ly + 4;
+  } else { canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_ORANGE); canvas.drawString(confirmText, 120, y); }
   canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
-  canvas.drawString("press or tap to confirm", 120, 135); canvas.drawString("hold the dial to cancel", 120, 155);
+  canvas.drawString("press or tap to confirm", 120, y + 35 - (confirmNote.length() ? 20 : 0));
+  canvas.drawString("hold the dial to cancel", 120, y + 55 - (confirmNote.length() ? 20 : 0));
   canvas.pushSprite(0, 0);
 }
 // ---- colour ring: full draw on entry; after that only the old bead, the new bead and the
@@ -1833,7 +1886,7 @@ static void openScan() {
   openList(UI_SCAN, 0);
 }
 static void openGroup(int g, int cursor = 0) { curGroup = g; openList(UI_SETGRP, cursor); }
-static void askConfirm(const String& t, void (*fn)(), UiMode back) { confirmText = t; confirmFn = fn; confirmBack = back; ui = UI_CONFIRM; needDraw = true; }
+static void askConfirm(const String& t, void (*fn)(), UiMode back, const String& note = "") { confirmText = t; confirmNote = note; confirmFn = fn; confirmBack = back; ui = UI_CONFIRM; needDraw = true; }
 static void openSpoolList(const SmResult& r) {
   listIds = r.ids; listLabels = r.labels;
   if (listIds.empty()) { setStatus("No spools found", 0xFFC040); goHome(); return; }
@@ -1951,7 +2004,13 @@ static void activateItem(int g, int i) {
       break;
     case G_UPDATES:
       if (i == 0) { cfg.autoUpdate = !cfg.autoUpdate; saveCfg(); }
-      if (i == 1) { updQueue(true); goHome(); return; }
+      if (i == 1 && !cfg.beta) {                   // turning beta on: explain the risk first
+        askConfirm("Use beta updates?", []() { cfg.beta = true; saveCfg(); updQueue(true, true); goHome(); }, UI_SETGRP,
+                   "Betas are test versions and|may have bugs. SpoolDial will|install the newest beta now.|You can turn beta off anytime.");
+        return;
+      }
+      if (i == 1) { cfg.beta = false; saveCfg(); updQueue(true, true); goHome(); return; }   // back to the release
+      if (i == 2) { updQueue(true); goHome(); return; }
       break;
     case G_DEVICE:
       if (i == 0) { openText(T_NAME, cfg.name); return; }
@@ -2282,7 +2341,7 @@ void setup() {
   canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
   canvas.drawString(cfg.name, 120, 105);
   canvas.setFont(&fonts::Font2); canvas.setTextColor(TFT_DARKGREY);
-  canvas.drawString("v" FW_VERSION, 120, 135);
+  canvas.drawString(verLabel(), 120, 135);
   if (prefs.getString("lastfw", "") != FW_VERSION) {        // first start after an update: say so
     String prev = prefs.getString("lastfw", "");
     if (prev.length()) { canvas.setTextColor(TFT_GREENYELLOW); canvas.drawString("updated from v" + prev, 120, 156); }

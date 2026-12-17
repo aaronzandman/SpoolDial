@@ -1,7 +1,9 @@
 name: release
 # Bump FW_VERSION in SpoolDial/SpoolDial_main.cpp and push to main: if there is no release for that
 # version yet, this builds the firmware and publishes release vX.Y.Z (the tag is created here).
-# The Dial checks the latest release daily and installs SpoolDial.bin when it is newer.
+# Channels: 0.x versions and any version with a suffix (1.1.0-beta.1) are published as
+# pre-releases = beta. Plain versions from 1.0.0 up are full releases = release candidate.
+# The Dial follows full releases only, unless "Beta updates" is on; then it follows the newest of any.
 on:
   push:
     branches: [main]
@@ -14,6 +16,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: One-time rename of the early releases v1.6.0-v1.8.2 to v0.6.0-v0.8.2 (beta)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "SpoolDial"; git config user.email "spooldial@users.noreply.github.com"
+          for old in v1.6.0 v1.7.0 v1.7.1 v1.7.2 v1.7.3 v1.7.4 v1.7.5 v1.7.6 v1.7.7 v1.7.8 v1.7.9 v1.8.0 v1.8.1 v1.8.2; do
+            gh release view "$old" >/dev/null 2>&1 || continue
+            new="v0.${old#v1.}"
+            sha=$(git rev-list -n 1 "$old")
+            git rev-parse -q --verify "refs/tags/$new" >/dev/null || { git tag "$new" "$sha"; git push origin "$new"; }
+            gh release edit "$old" --tag "$new" --title "$new" --prerelease --latest=false
+            git push origin --delete "$old" || true
+            echo "renamed $old -> $new"
+          done
       - name: Read FW_VERSION, skip if already released
         id: ver
         env:
@@ -21,6 +39,7 @@ jobs:
         run: |
           v=$(grep -oP '#define FW_VERSION "\K[^"]+' SpoolDial/SpoolDial_main.cpp)
           echo "tag=v$v" >> $GITHUB_OUTPUT
+          if [[ "$v" == 0.* || "$v" == *-* ]]; then echo "pre=true" >> $GITHUB_OUTPUT; else echo "pre=false" >> $GITHUB_OUTPUT; fi
           if gh release view "v$v" >/dev/null 2>&1; then echo "exists=true" >> $GITHUB_OUTPUT; else echo "exists=false" >> $GITHUB_OUTPUT; fi
       - if: steps.ver.outputs.exists == 'false'
         uses: arduino/setup-arduino-cli@v2
@@ -45,6 +64,8 @@ jobs:
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.ver.outputs.pre == 'true' }}
+          make_latest: ${{ steps.ver.outputs.pre == 'true' && 'false' || 'true' }}
           files: |
             SpoolDial.bin
             SpoolDial-merged.bin

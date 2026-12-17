@@ -9,17 +9,30 @@ to Spoolman over Wi-Fi.
   (it holds the 8 MB partition table with two app slots for over-the-air updates).
 - **After that:** the Dial updates itself from this repo's releases.
 
+## Versions and channels
+- **0.x** (now): beta. **1.0.0** will be the first release candidate.
+- After 1.0, betas of the next version are tagged like `v1.1.0-beta.1`.
+- 0.x and `-beta` versions are published as GitHub **pre-releases**; plain versions from 1.0.0 up are
+  full **releases**. (The early v1.6.0-v1.8.2 releases were renamed v0.6.0-v0.8.2.)
+
 ## Updates
-- Settings > Auto update: **Daily** (default) or **Off**.
-- Settings > Check for update, or the "Check for update now" button on the web page, checks at once.
-- The Dial reads `releases/latest`, compares the tag with its own version, and installs the
-  `SpoolDial.bin` asset over HTTPS (certificates checked against `SpoolDial/ca_bundle.h`).
+- Settings > Updates > Auto update: **Daily** (default) or **Off**.
+- Settings > Updates > **Beta updates** (also on the web page, Updates section):
+  - **Off** (default): follows full releases only (`releases/latest`).
+  - **On**: follows the newest release of any kind, betas included. Turning it on asks for
+    confirmation, then installs the newest beta at once.
+  - Turning it off at any time installs the newest full release at once, even if that is an older
+    version than the beta. Before 1.0.0 exists there is no release to go back to, so the Dial says
+    so and stays on its beta.
+- Check now (Dial) or "Check for update now" (web page) checks at once.
+- Updates install `SpoolDial.bin` over HTTPS (certificates checked against `SpoolDial/ca_bundle.h`).
 
 ## Releasing
-1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp`.
+1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp` (`0.9.1`, ..., `1.0.0`, `1.1.0-beta.1`, ...).
 2. Commit and push to `main`.
 3. The `release` workflow sees a version with no release yet, builds it, and publishes release
-   `vX.Y.Z` with `SpoolDial.bin` + `SpoolDial-merged.bin` (it creates the tag itself).
+   `vX.Y.Z` with `SpoolDial.bin` + `SpoolDial-merged.bin` (it creates the tag itself), as a
+   pre-release for betas and as the latest release otherwise.
 
 ## Default Wi-Fi
 Copy `SpoolDial/secrets.example.h` to `SpoolDial/secrets.h` (git-ignored) for a local build with a
