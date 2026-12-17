@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "0.9.0"      // 0.x = beta; 1.0.0 = first release candidate; "1.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.0"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -775,8 +775,8 @@ static void readSpool(JsonDocument& d, SmResult& r) {
 
 // ---- firmware updates from GitHub releases (tag vX.Y.Z with an asset named SpoolDial.bin)
 // Two channels:
-//   release (default): the newest GitHub release that is not marked pre-release (1.0.0 and later)
-//   beta (opt-in):     the newest release of any kind, pre-releases included (all 0.x, and x.y.z-beta.n)
+//   release (default): the newest GitHub release that is not marked pre-release, from 2.0.0 up
+//   beta (opt-in):     the newest release of any kind (all 1.x, and x.y.z-beta.n after 2.0)
 static long long verKey(String v) {               // "v1.2.3" > "v1.2.3-beta.4" > "v1.2.2"
   v.trim(); if (v.startsWith("v") || v.startsWith("V")) v.remove(0, 1);
   int dash = v.indexOf('-'); String core = dash >= 0 ? v.substring(0, dash) : v;
@@ -787,7 +787,7 @@ static long long verKey(String v) {               // "v1.2.3" > "v1.2.3-beta.4" 
   return ((a * 1000LL + b) * 1000LL + c) * 1000LL + pre;
 }
 static String bareVer(String v) { v.trim(); if (v.startsWith("v") || v.startsWith("V")) v.remove(0, 1); return v; }
-static bool isBetaVer(const String& v) { String b = bareVer(v); return b.startsWith("0.") || b.indexOf('-') >= 0; }
+static bool isBetaVer(const String& v) { String b = bareVer(v); return b.toInt() < 2 || b.indexOf('-') >= 0; }
 static String verLabel() { return String("v" FW_VERSION) + (isBetaVer(FW_VERSION) ? " beta" : ""); }
 
 static bool ghGet(const String& path, String& body, SmResult& r) {
@@ -809,6 +809,8 @@ static void checkUpdate(SmResult& r, bool beta) {
     r.newVer = String((const char*)(d["tag_name"] | ""));
     for (JsonObject a : d["assets"].as<JsonArray>())
       if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
+    // the early 1.x builds were published as normal releases; they are betas, never a release candidate
+    if (isBetaVer(r.newVer)) { r.newVer = ""; r.binUrl = ""; r.err = "No release candidate yet"; return; }
   } else {                                         // beta channel: newest of the recent releases, any kind
     if (!ghGet("/releases?per_page=6", body, r)) return;
     JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true;
@@ -1238,7 +1240,7 @@ brands:E.brands.filter(b=>b.name.trim()).map(b=>({name:b.name.trim(),spool_g:+b.
 customColors:E.cols.filter(c=>c.custom).map(c=>({hex:c.hex,name:c.name})),hiddenColors:E.cols.filter(c=>c.hidden&&!c.custom).map(c=>c.hex),colorOrder:E.cols.map(c=>c.hex)};
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Lists saved',!r.err);load()}
 async function load(){C=await j('/api/cfg');$('title').textContent=C.name;document.title=C.name;build();fillLists();
-$('fw').textContent='Firmware v'+C.fw+(C.fw.startsWith('0.')||C.fw.includes('-')?' beta':'')+(C.beta?' (beta updates on)':'')+(C.updErr?' - last update error: '+C.updErr:'');const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
+$('fw').textContent='Firmware v'+C.fw+(parseInt(C.fw)<2||C.fw.includes('-')?' beta':'')+(C.beta?' (beta updates on)':'')+(C.updErr?' - last update error: '+C.updErr:'');const w=C.wifi;$('wnote').innerHTML=(w.note?w.note+'<br>':'')+'Connected to '+w.ssid+(w.ip?', '+w.ip:'');
 $('wssid').innerHTML='<option value="'+w.ssid+'">'+w.ssid+' (current)</option>';
 $('lloc').innerHTML=C.locations.map(l=>'<option>'+l+'</option>').join('');state()}
 async function state(){S=await j('/api/state');const sel=(id,arr,cur)=>{const e=$(id);if(document.activeElement==e)return;e.innerHTML=arr.map(x=>'<option'+(x==cur?' selected':'')+'>'+x+'</option>').join('')};

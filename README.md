@@ -10,10 +10,11 @@ to Spoolman over Wi-Fi.
 - **After that:** the Dial updates itself from this repo's releases.
 
 ## Versions and channels
-- **0.x** (now): beta. **1.0.0** will be the first release candidate.
-- After 1.0, betas of the next version are tagged like `v1.1.0-beta.1`.
-- 0.x and `-beta` versions are published as GitHub **pre-releases**; plain versions from 1.0.0 up are
-  full **releases**. (The early v1.6.0-v1.8.2 releases were renamed v0.6.0-v0.8.2.)
+- **1.x** (now): beta. **2.0.0** will be the first release candidate.
+- After 2.0, betas of the next version are tagged like `v2.1.0-beta.1`.
+- New 1.x and `-beta` versions are published as GitHub **pre-releases**; plain versions from 2.0.0 up
+  are full **releases**. The early v1.6.0-v1.8.2 went out as normal releases; the Dial still treats
+  them as betas.
 
 ## Updates
 - Settings > Updates > Auto update: **Daily** (default) or **Off**.
@@ -22,13 +23,13 @@ to Spoolman over Wi-Fi.
   - **On**: follows the newest release of any kind, betas included. Turning it on asks for
     confirmation, then installs the newest beta at once.
   - Turning it off at any time installs the newest full release at once, even if that is an older
-    version than the beta. Before 1.0.0 exists there is no release to go back to, so the Dial says
+    version than the beta. Before 2.0.0 exists there is no release to go back to, so the Dial says
     so and stays on its beta.
 - Check now (Dial) or "Check for update now" (web page) checks at once.
 - Updates install `SpoolDial.bin` over HTTPS (certificates checked against `SpoolDial/ca_bundle.h`).
 
 ## Releasing
-1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp` (`0.9.1`, ..., `1.0.0`, `1.1.0-beta.1`, ...).
+1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp` (`1.9.1`, ..., `2.0.0`, `2.1.0-beta.1`, ...).
 2. Commit and push to `main`.
 3. The `release` workflow sees a version with no release yet, builds it, and publishes release
    `vX.Y.Z` with `SpoolDial.bin` + `SpoolDial-merged.bin` (it creates the tag itself), as a
