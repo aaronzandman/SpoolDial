@@ -25,8 +25,11 @@ jobs:
           echo "tag=v$v" >> $GITHUB_OUTPUT
           if [[ "${v%%.*}" -lt 2 || "$v" == *-* ]]; then echo "pre=true" >> $GITHUB_OUTPUT; else echo "pre=false" >> $GITHUB_OUTPUT; fi
           if gh release view "v$v" >/dev/null 2>&1; then echo "exists=true" >> $GITHUB_OUTPUT; else echo "exists=false" >> $GITHUB_OUTPUT; fi
-      - if: steps.ver.outputs.exists == 'false'
-        uses: arduino/setup-arduino-cli@v2
+      - name: Install arduino-cli
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR="$HOME/bin" sh -s 1.1.1
+          echo "$HOME/bin" >> "$GITHUB_PATH"
       - name: Install ESP32 core and libraries
         if: steps.ver.outputs.exists == 'false'
         run: |
