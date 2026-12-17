@@ -1,19 +1,26 @@
 name: release
-# Bump FW_VERSION in SpoolDial/SpoolDial_main.cpp and push to main: if there is no release for that
-# version yet, this builds the firmware and publishes release vX.Y.Z (the tag is created here).
-# Channels: 1.x versions and any version with a suffix (2.1.0-beta.1) are published as
-# pre-releases = beta. Plain versions from 2.0.0 up are full releases = release candidate.
-# The Dial follows full releases only, unless "Beta updates" is on; then it follows the newest of any.
+# Bump FW_VERSION and push to main: for each firmware below whose version has no release yet, this
+# builds it and publishes release vX.Y.Z (the tag is created here) with SpoolDial.bin and
+# SpoolDial-merged.bin.
+#   SpoolDial/  the real firmware. 1.x (and later x.y.z-beta.n) is beta -> published as a pre-release.
+#   StandBy/    2.0.0 "Please stand by" placeholder -> published as the latest full release.
+# The Dial follows full releases, unless "Beta updates" is on; then it follows the newest pre-release.
 on:
   push:
     branches: [main]
-    paths: ["SpoolDial/**", ".github/workflows/release.yml"]
+    paths: ["SpoolDial/**", "StandBy/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 permissions:
   contents: write
+concurrency: release
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        sketch: [SpoolDial, StandBy]
     steps:
       - uses: actions/checkout@v4
       - name: Read FW_VERSION, skip if already released
@@ -21,13 +28,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          v=$(grep -oP '#define FW_VERSION "\K[^"]+' SpoolDial/SpoolDial_main.cpp)
+          v=$(grep -oP '#define FW_VERSION "\K[^"]+' ${{ matrix.sketch }}/${{ matrix.sketch }}_main.cpp)
           echo "tag=v$v" >> $GITHUB_OUTPUT
           if [[ "${v%%.*}" -lt 2 || "$v" == *-* ]]; then echo "pre=true" >> $GITHUB_OUTPUT; else echo "pre=false" >> $GITHUB_OUTPUT; fi
           if gh release view "v$v" >/dev/null 2>&1; then echo "exists=true" >> $GITHUB_OUTPUT; else echo "exists=false" >> $GITHUB_OUTPUT; fi
       - name: Install arduino-cli
         if: steps.ver.outputs.exists == 'false'
         run: |
+          mkdir -p "$HOME/bin"
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR="$HOME/bin" sh -s 1.1.1
           echo "$HOME/bin" >> "$GITHUB_PATH"
       - name: Install ESP32 core and libraries
@@ -41,19 +49,29 @@ jobs:
       - name: Build
         if: steps.ver.outputs.exists == 'false'
         run: |
+          [ -f ${{ matrix.sketch }}/ca_bundle.h ] || cp SpoolDial/ca_bundle.h ${{ matrix.sketch }}/
           arduino-cli compile --fqbn esp32:esp32:m5stack_stamp_s3:FlashSize=8M \
             --build-property build.partitions=default_8MB --build-property upload.maximum_size=3342336 \
-            --output-dir build SpoolDial
-          cp build/SpoolDial.ino.bin SpoolDial.bin
-          cp build/SpoolDial.ino.merged.bin SpoolDial-merged.bin
+            --output-dir build ${{ matrix.sketch }}
+          cp build/${{ matrix.sketch }}.ino.bin SpoolDial.bin
+          cp build/${{ matrix.sketch }}.ino.merged.bin SpoolDial-merged.bin
+      - name: Release notes
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          if [ "${{ matrix.sketch }}" = "StandBy" ]; then
+            printf 'Placeholder release: a "Please stand by" screen. SpoolDial is still in beta.\n\nTo use SpoolDial now: hold the dial > Settings > Beta updates > On. It installs the newest beta.\n' > notes.md
+          else
+            printf 'Beta. Installed by Dials with Settings > Updates > Beta updates on.\n' > notes.md
+          fi
       - if: steps.ver.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}${{ matrix.sketch == 'StandBy' && ' - Please stand by' || ' beta' }}
           target_commitish: ${{ github.sha }}
           prerelease: ${{ steps.ver.outputs.pre == 'true' }}
           make_latest: ${{ steps.ver.outputs.pre == 'true' && 'false' || 'true' }}
+          body_path: notes.md
           files: |
             SpoolDial.bin
             SpoolDial-merged.bin
-          generate_release_notes: true

@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.0"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.1"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -776,7 +776,7 @@ static void readSpool(JsonDocument& d, SmResult& r) {
 // ---- firmware updates from GitHub releases (tag vX.Y.Z with an asset named SpoolDial.bin)
 // Two channels:
 //   release (default): the newest GitHub release that is not marked pre-release, from 2.0.0 up
-//   beta (opt-in):     the newest release of any kind (all 1.x, and x.y.z-beta.n after 2.0)
+//   beta (opt-in):     the newest GitHub pre-release (all 1.x from 1.9.0, and x.y.z-beta.n after 2.0)
 static long long verKey(String v) {               // "v1.2.3" > "v1.2.3-beta.4" > "v1.2.2"
   v.trim(); if (v.startsWith("v") || v.startsWith("V")) v.remove(0, 1);
   int dash = v.indexOf('-'); String core = dash >= 0 ? v.substring(0, dash) : v;
@@ -811,16 +811,16 @@ static void checkUpdate(SmResult& r, bool beta) {
       if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
     // the early 1.x builds were published as normal releases; they are betas, never a release candidate
     if (isBetaVer(r.newVer)) { r.newVer = ""; r.binUrl = ""; r.err = "No release candidate yet"; return; }
-  } else {                                         // beta channel: newest of the recent releases, any kind
-    if (!ghGet("/releases?per_page=6", body, r)) return;
-    JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true;
+  } else {                                         // beta channel: newest of the recent pre-releases
+    if (!ghGet("/releases?per_page=8", body, r)) return;
+    JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
     f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
     JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
     body = String();
     if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
     long long best = -1;
     for (JsonObject rel : d.as<JsonArray>()) {
-      if (rel["draft"] | false) continue;
+      if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;
       String tag = String((const char*)(rel["tag_name"] | "")), url;
       for (JsonObject a : rel["assets"].as<JsonArray>())
         if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") url = String((const char*)(a["browser_download_url"] | ""));
@@ -1214,7 +1214,7 @@ else if(f[2]=='list'){const o=listOpts(f[3]);h+='<label>'+f[1]+'</label><select 
 else if(f[2]=='sel')h+='<label>'+f[1]+'</label><select id="'+id+'">'+f[3].map((o,i)=>'<option value='+i+(v==i?' selected':'')+'>'+o+'</option>').join('')+'</select>';
 else h+='<label>'+f[1]+'</label><input type='+(f[2]=='num'?'number':f[2]=='pass'?'password':'text')+' id="'+id+'" value="'+(f[2]=='pass'?'':(v??''))+'"'+(f[2]=='pass'?' placeholder="(unchanged)"':'')+'>'});
 h+='<button onclick="saveSec('+si+')">Save</button></details>'});$('sections').innerHTML=h}
-async function saveSec(si){const b=document.getElementById('f_beta');if(b&&SEC[si][1].some(f=>f[0]=='beta')&&b.checked&&!C.beta&&!confirm('Turn on beta updates?\n\nBetas are test versions and may have bugs. SpoolDial will download and install the newest beta now, then keep updating to new betas.\n\nYou can turn beta off at any time; it then goes back to the newest release.')){b.checked=false;return}const o={};SEC[si][1].forEach(f=>{const e=document.getElementById('f_'+f[0]);let v=f[2]=='bool'?e.checked:e.value;
+async function saveSec(si){const b=document.getElementById('f_beta');if(b&&SEC[si][1].some(f=>f[0]=='beta')&&b.checked&&!C.beta&&!confirm('Turn on beta updates?\n\nBetas are test versions and may have bugs. SpoolDial will download and install the newest beta now, then keep updating to new betas.\n\nYou can turn beta off at any time; it then goes back to the newest release.')){b.checked=false;return}if(b&&SEC[si][1].some(f=>f[0]=='beta')&&!b.checked&&C.beta&&!confirm('Turn off beta updates?\n\nSpoolDial will download and install the newest release now. Until 2.0 is ready that is a \'Please stand by\' screen; turn beta back on there (hold the dial > Settings) to return.')){b.checked=true;return}const o={};SEC[si][1].forEach(f=>{const e=document.getElementById('f_'+f[0]);let v=f[2]=='bool'?e.checked:e.value;
 if(f[2]=='num'||f[2]=='range'||f[2]=='sel')v=Number(v);if(f[2]=='pass'&&!v)return;s(o,f[0],v)});
 const r=await j('/api/cfg',{method:'POST',body:JSON.stringify(o)});msg(r.msg||'Saved',!r.err);load()}
 let E={};
@@ -2011,7 +2011,11 @@ static void activateItem(int g, int i) {
                    "Betas are test versions and|may have bugs. SpoolDial will|install the newest beta now.|You can turn beta off anytime.");
         return;
       }
-      if (i == 1) { cfg.beta = false; saveCfg(); updQueue(true, true); goHome(); return; }   // back to the release
+      if (i == 1) {                                // turning beta off: say what happens, then go to the release
+        askConfirm("Leave beta?", []() { cfg.beta = false; saveCfg(); updQueue(true, true); goHome(); }, UI_SETGRP,
+                   "SpoolDial will install the|newest release now. Until 2.0|is ready that is a 'Please|stand by' screen.");
+        return;
+      }
       if (i == 2) { updQueue(true); goHome(); return; }
       break;
     case G_DEVICE:

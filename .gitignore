@@ -1,3 +1,5 @@
 SpoolDial/secrets.h
 build/
 *.bin
+StandBy/ca_bundle.h
+StandBy/secrets.h

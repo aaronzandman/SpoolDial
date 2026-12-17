@@ -10,30 +10,32 @@ to Spoolman over Wi-Fi.
 - **After that:** the Dial updates itself from this repo's releases.
 
 ## Versions and channels
-- **1.x** (now): beta. **2.0.0** will be the first release candidate.
-- After 2.0, betas of the next version are tagged like `v2.1.0-beta.1`.
-- New 1.x and `-beta` versions are published as GitHub **pre-releases**; plain versions from 2.0.0 up
-  are full **releases**. The early v1.6.0-v1.8.2 went out as normal releases; the Dial still treats
-  them as betas.
+- **1.x** (now): beta, published as GitHub **pre-releases** from 1.9.0. Later betas are tagged like
+  `v2.1.0-beta.1`.
+- **2.0.0** is, for now, a placeholder in `StandBy/`: an animated "Please stand by" test card that
+  says SpoolDial is still in beta. Hold the dial for its settings (Auto update, Beta updates);
+  turning Beta updates on installs the newest beta. It also has a few channels to flip through with
+  the dial, including a small game. It shares the Dial's saved settings and Wi-Fi.
+- The early v1.6.0-v1.8.2 went out as normal releases; they count as betas.
 
 ## Updates
 - Settings > Updates > Auto update: **Daily** (default) or **Off**.
 - Settings > Updates > **Beta updates** (also on the web page, Updates section):
-  - **Off** (default): follows full releases only (`releases/latest`).
-  - **On**: follows the newest release of any kind, betas included. Turning it on asks for
-    confirmation, then installs the newest beta at once.
-  - Turning it off at any time installs the newest full release at once, even if that is an older
-    version than the beta. Before 2.0.0 exists there is no release to go back to, so the Dial says
-    so and stays on its beta.
+  - **Off** (default): follows full releases only (`releases/latest`) - for now the 2.0 stand-by.
+  - **On**: follows the newest pre-release (beta). Turning it on asks for confirmation, then
+    installs the newest beta at once.
+  - Turning it off asks for confirmation, then installs the newest full release at once.
 - Check now (Dial) or "Check for update now" (web page) checks at once.
 - Updates install `SpoolDial.bin` over HTTPS (certificates checked against `SpoolDial/ca_bundle.h`).
 
 ## Releasing
-1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp` (`1.9.1`, ..., `2.0.0`, `2.1.0-beta.1`, ...).
+1. Bump `FW_VERSION` in `SpoolDial/SpoolDial_main.cpp` (betas: `1.9.2`, ...) or in
+   `StandBy/StandBy_main.cpp`.
 2. Commit and push to `main`.
 3. The `release` workflow sees a version with no release yet, builds it, and publishes release
    `vX.Y.Z` with `SpoolDial.bin` + `SpoolDial-merged.bin` (it creates the tag itself), as a
    pre-release for betas and as the latest release otherwise.
+   (`ca_bundle.h` lives in `SpoolDial/`; the workflow copies it into `StandBy/` for the build.)
 
 ## Default Wi-Fi
 Copy `SpoolDial/secrets.example.h` to `SpoolDial/secrets.h` (git-ignored) for a local build with a
