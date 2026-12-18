@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.9"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.10"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -297,7 +297,7 @@ static void zeroScale() {
 }
 
 // empty-spool weights, by brand name (user table; Spoolman's vendor weights when that option is on)
-static void saveCfg();
+static void saveCfg(); static float curTare();
 static std::vector<String> smVendorName; static std::vector<float> smVendorTare;
 static float tareForName(const String& b) {
   if (cfg.smTares) for (size_t i = 0; i < smVendorName.size(); i++) if (smVendorName[i].equalsIgnoreCase(b) && smVendorTare[i] > 0) return smVendorTare[i];
@@ -445,7 +445,7 @@ static bool writeTag(Rc522& r, String& err) {
   uint8_t data[220];
   // remaining filament, when a spool is on the scale and we know its empty weight
   int wg = -1;
-  float t0 = selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand);
+  float t0 = curTare();
   if (cfg.wWeight && scaleBus != SB_NONE && scaleOk && t0 > 0 && grams > t0 + 2) wg = (int)roundf(grams - t0);
   int sid = cfg.wSpool ? selSpool : -1;
   lastWrittenG = wg;
@@ -1076,7 +1076,7 @@ static bool smQueue(JobType t, int id = -1, const String& str = "", int mode = 0
   if (!wifiUp()) { if (!quiet) setStatus("Spoolman: Wi-Fi not connected", 0xFFC040); if (t == J_MEASURE && id >= 0 && scaleOk) offQAdd(id, grams); return false; }
   job = SmJob(); job.type = t; job.id = id; job.str = str; job.mode = mode;
   job.gross = (scaleBus != SB_NONE && scaleOk) ? grams : 0;
-  job.tare = smTare > 0 ? smTare : tareFor(selBrand);
+  job.tare = curTare();
   job.mat = selMatName; job.brand = selBrandName; job.col = hex6(selRgb); job.colName = colorName(selRgb);
   if (t == J_FLUSH) job.pend = offQ;
   jobPending = true; needDraw = true;
@@ -1205,7 +1205,7 @@ input[type=range]{width:100%}button{padding:8px 14px;margin:8px 6px 0 0;font-siz
 <div class=row><div><label>Type</label><select id=lmat></select></div><div><label>Brand</label><select id=lbrand></select></div></div>
 <div class=row><div><label>Colour</label><select id=lcol></select></div><div><label>Spool #</label><input type=number id=lspool></div></div>
 <button onclick=setSel()>Apply</button><button onclick="act('read')">Read tag</button><button onclick="act('write')">Write tag</button>
-<div id=smbtn><button onclick="act('reweigh')">Re-weigh to Spoolman</button><button onclick="act('newspool')">New spool</button>
+<div id=smbtn><button onclick="act('reweigh')">Re-weigh to Spoolman</button><button onclick="if(confirm('Create a new spool in Spoolman from the current type, brand and colour?'))act('newspool')">New spool</button>
 <button onclick="if(confirm('Archive this spool?'))act('archive')">Archive</button>
 <div class=row><select id=lloc></select><button onclick="act('loc&v='+encodeURIComponent(lloc.value))">Set location</button></div></div></details>
 <details><summary>Wi-Fi</summary><p id=wnote class=note></p><label>Network</label><select id=wssid></select>
@@ -1485,8 +1485,8 @@ static void applyScreen() {
 }
 
 // ---- weight in the chosen unit, net of the empty spool. Works with or without Spoolman:
-// empty-spool weight = the linked Spoolman spool's, else the brand's (built-in list / learned).
-static float curTare() { return selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand); }
+// empty-spool weight = the brand selected on the Dial (brand list / learned), else the linked Spoolman spool's.
+static float curTare() { float b = tareFor(selBrand); return b > 0 ? b : (selSpool >= 0 && smTare > 0 ? smTare : 0); }
 static String fmtWeight() {
   if (scaleBus == SB_NONE) return "";
   if (!scaleOk) return "scale ?";
@@ -1743,7 +1743,12 @@ static String listSub(int i) {
   if (ui == UI_SETGRP && i < G_COUNTS[curGroup]) return itemValue(curGroup, i);
   if (ui == UI_PICK_MAT && MATERIALS[i].tmin > 0) return String(MATERIALS[i].tmin) + "-" + String(MATERIALS[i].tmax) + " C";
   if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
-  if (ui == UI_PICK_BRAND) { float t = tareForName(BRANDS[i]); return t > 0 ? "empty spool " + String((int)roundf(t)) + " g" : String("empty spool: not set"); }
+  if (ui == UI_PICK_BRAND) {
+    float t = tareForName(BRANDS[i]);
+    if (t <= 0) return String("empty spool: not set");
+    if (scaleBus != SB_NONE && scaleOk && grams >= 10) return "empty " + String((int)roundf(t)) + " g = " + String((int)roundf(max(0.0f, grams - t))) + " g net";
+    return "empty spool " + String((int)roundf(t)) + " g";
+  }
   return "";
 }
 static int listCurrent() { return ui == UI_PICK_MAT ? selMat : ui == UI_PICK_BRAND ? selBrand : -1; }
@@ -2024,7 +2029,8 @@ static bool writeTagData(Rc522& r, const TagInfo& t, int wg, int sid, String& er
 static void autoWeighNow(ReaderState& p) {
   const TagInfo& t = aw.t;
   int sid = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == aw.uid ? selSpool : -1);
-  float tare = (sid >= 0 && sid == selSpool && smTare > 0) ? smTare : tareForName(t.brand);
+  float tare = (t.brand.length() == 0 || t.brand.equalsIgnoreCase(selBrandName)) ? curTare() : tareForName(t.brand);
+  if (tare <= 0 && sid >= 0 && sid == selSpool && smTare > 0) tare = smTare;
   String what;
   if (cfg.wWeight && tare > 0 && grams > tare + 2) {
     int wg = (int)roundf(grams - tare);
@@ -2057,12 +2063,17 @@ static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
 }
 // NEW: a fresh spool in Spoolman from the current Type / Brand / Colour (+ weight when on the scale).
 // When it's created and a tag is on the reader, the tag is written straight away with the new spool #.
-static void newSpool() {
-  if (!smOn) { setStatus("NEW makes a Spoolman spool - turn Spoolman on", 0xFFC040, 4000); sndUi(800, 120); return; }
+static void newSpoolGo() {
   if (smQueue(J_CREATE, -1, presentReader() ? presentReader()->uid : lastTagUid)) {
     newSpoolWrite = presentReader() != nullptr;
     setStatus("Creating spool in Spoolman...", 0x60C0FF, 8000);
   }
+}
+static void newSpool() {
+  if (!smOn) { setStatus("NEW makes a Spoolman spool - turn Spoolman on", 0xFFC040, 4000); sndUi(800, 120); return; }
+  String w = (scaleBus != SB_NONE && scaleOk && grams >= 10 && curTare() > 0) ? String((int)roundf(max(0.0f, grams - curTare()))) + " g net" : String("no weight");
+  askConfirm("Create new spool?", newSpoolGo, UI_HOME,
+             selMatName + " " + colorName(selRgb) + "|" + selBrandName + ", " + w + "|" + (presentReader() ? "and write the tag on the reader" : "in Spoolman"));
 }
 static void readNow() {
   ReaderState* p = presentReader();
@@ -2159,7 +2170,7 @@ static void spoolAction(int a) {
     case SA_ARCHIVE:
       if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
       askConfirm("Archive spool #" + String(selSpool) + "?", []() { smQueue(J_ARCHIVE, selSpool); goHome(); }, UI_SPOOLMENU); return;
-    case SA_NEW: if (smQueue(J_CREATE, -1, lastTagUid)) setStatus("Creating spool in Spoolman...", 0x60C0FF); goHome(); return;
+    case SA_NEW: goHome(); newSpool(); return;
     case SA_UNLINK: selSpool = -1; smTare = 0; smInitial = 0; dirty = true; lastChange = millis(); goHome(); return;
   }
 }
@@ -2584,7 +2595,8 @@ void loop() {
     lastScale = now;
     bool ok = readScale(); exPortA();
     int g = (int)roundf(grams);
-    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME || ui == UI_ZERO) needDraw = true; }
+    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME || ui == UI_ZERO || ui == UI_PICK_BRAND) needDraw = true;
+      if (ui == UI_HOME && abs(g - stableRef) > 5 && millis() < statusUntil && !jobPending) statusUntil = 0; }   // weight moving: show it live, not an old message
     if (!ok || abs(g - stableRef) > 2) { stableRef = g; stableSince = now; }
   }
   if (aw.armed && ui == UI_HOME && !busy && !jobPending) {
