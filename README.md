@@ -9,6 +9,9 @@ to Spoolman over Wi-Fi.
   (it holds the 8 MB partition table with two app slots for over-the-air updates).
 - **After that:** the Dial updates itself from this repo's releases.
 
+## Printed station
+STL files for the station (v14), assembly notes and screw sizes: [`hardware/`](hardware/README.md).
+
 ## Versions and channels
 - **1.x** (now): beta, published as GitHub **pre-releases** from 1.9.0. Later betas are tagged like
   `v2.1.0-beta.1`.
