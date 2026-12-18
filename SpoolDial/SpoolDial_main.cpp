@@ -8,7 +8,7 @@
 //   Mini Scales Unit (U177)     optional, Port B (or Port A through a hub), I2C 0x26
 //
 // Controls
-//   Home: TYPE, BRAND, COLOR (+ SPOOL # when Spoolman is on), READ and WRITE
+//   Home: TYPE, BRAND, COLOR (+ SPOOL # when Spoolman is on), NEW (spool) and WRITE
 //     turn the dial or tap to highlight; press the dial or tap again to open / read / write
 //   One dial click = one step; spinning fast skips ahead in the colour ring and long lists
 //   Lists and the colour ring: turn or tap to move, press or tap the middle to choose
@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.7"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.8"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -1103,6 +1103,7 @@ static void applySpool(const SmResult& r) {
 }
 
 static void openSpoolList(const SmResult& r);   // UI (spool picker)
+static void writeNow(); static bool newSpoolWrite = false;   // NEW button: write the tag once the spool exists
 static void smPoll() {                   // main loop: pick up a finished job
   if (!resReady) return;
   SmResult r = res; resReady = false; needDraw = true;
@@ -1148,7 +1149,11 @@ static void smPoll() {                   // main loop: pick up a finished job
       }
       setStatus(msg, col, 5000); beep(2400, 40); break;
     }
-    case J_CREATE: applySpool(r); setStatus("New spool #" + String(r.id) + " in Spoolman", 0x40E060, 4000); beep(2600, 60); break;
+    case J_CREATE: {
+      applySpool(r); setStatus("New spool #" + String(r.id) + " in Spoolman", 0x40E060, 4000); beep(2600, 60);
+      if (newSpoolWrite) { newSpoolWrite = false; if (presentReader()) writeNow(); }   // NEW button: tag gets the spool #
+      break;
+    }
     case J_MEASURE:
       smTare = r.tare > 0 ? r.tare : smTare; smRemaining = r.remaining; if (r.initial > 0) smInitial = r.initial;
       setStatus("Spool #" + String(r.id) + (r.remaining >= 0 ? "  " + String((int)roundf(r.remaining)) + " g left" : "  updated"), 0x40E060, 4000);
@@ -1504,7 +1509,7 @@ static void rowGeom(int i, int& x, int& y, int& w, int& h) {
   if (nRows() == 4) { x = 26; w = 188; h = 31; y = 56 + i * 34; }
   else { x = 28; w = 184; h = 38; y = 60 + i * 43; }
 }
-static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = READ, 1 = WRITE
+static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = NEW (spool), 1 = WRITE
   y = nRows() == 4 ? 194 : 192; h = 28; w = 62; x = k == 0 ? 56 : 122;
 }
 // Wi-Fi symbol: green = connected, yellow = connecting / trying a network, red = problem
@@ -1606,7 +1611,7 @@ static void drawHome() {
     if (hi) canvas.drawRoundRect(x - 1, y - 1, w + 2, h + 2, h / 2 + 1, TFT_WHITE);
     canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b);
     canvas.setTextColor(hi ? TFT_WHITE : C_DIM);
-    canvas.drawString(k ? "WRITE" : "READ", x + w / 2, y + h / 2 + 1);
+    canvas.drawString(k ? "WRITE" : "NEW", x + w / 2, y + h / 2 + 1);
   }
   if (millis() < flashUntil) for (int k = 0; k < 3; k++) canvas.drawCircle(120, 120, 118 - k, c565(flashColor));
   canvas.pushSprite(0, 0);
@@ -2049,6 +2054,15 @@ static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
   } else setStatus("On tag: " + info + (t.smId >= 0 ? "  #" + String(t.smId) : ""), 0x60C0FF, 6000);
   flash(0x60C0FF, 400); tagSnd(2000, 60);
 }
+// NEW: a fresh spool in Spoolman from the current Type / Brand / Colour (+ weight when on the scale).
+// When it's created and a tag is on the reader, the tag is written straight away with the new spool #.
+static void newSpool() {
+  if (!smOn) { setStatus("NEW makes a Spoolman spool - turn Spoolman on", 0xFFC040, 4000); sndUi(800, 120); return; }
+  if (smQueue(J_CREATE, -1, presentReader() ? presentReader()->uid : lastTagUid)) {
+    newSpoolWrite = presentReader() != nullptr;
+    setStatus("Creating spool in Spoolman...", 0x60C0FF, 8000);
+  }
+}
 static void readNow() {
   ReaderState* p = presentReader();
   if (!p) { setStatus("No tag on a reader", 0xFFC040); sndUi(800, 150); return; }
@@ -2233,7 +2247,7 @@ activate:
     setStatus(batch ? "Batch ON: new tags are written" : "Batch OFF", batch ? 0xFFA040 : 0xFFFFFF);
     sndUi(batch ? 3000 : 1500, 120);
   }
-  else if (homeCur == nRows()) readNow();
+  else if (homeCur == nRows()) newSpool();
   else if (homeCur == nRows() + 1) writeNow();
   else if (homeCur == 0) openPicker(UI_PICK_MAT);
   else if (homeCur == 1) openPicker(UI_PICK_BRAND);
