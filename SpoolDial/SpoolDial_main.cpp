@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.2"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.3"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -790,8 +790,29 @@ static String bareVer(String v) { v.trim(); if (v.startsWith("v") || v.startsWit
 static bool isBetaVer(const String& v) { String b = bareVer(v); return b.toInt() < 2 || b.indexOf('-') >= 0; }
 static String verLabel() { return String("v" FW_VERSION) + (isBetaVer(FW_VERSION) ? " beta" : ""); }
 
-// Ask the GitHub API and parse the reply as it streams in, keeping only the fields in `filter`
-// (the release list is ~40 KB: too big to hold as one string next to the screen buffer).
+// Read the whole reply body ourselves: chunked reads with our own timeout, length checked.
+static bool readBody(HTTPClient& h, String& out, String& err) {
+  int len = h.getSize();                           // -1 when the server does not say
+  if (len > 60000) { err = "reply too big (" + String(len) + ")"; return false; }
+  NetworkClient* st = h.getStreamPtr();
+  out = String();
+  if (!out.reserve(len > 0 ? len + 1 : 24000)) { err = "no memory for reply (" + String(len) + ")"; return false; }
+  char buf[512]; int got = 0; uint32_t last = millis();
+  while (len < 0 || got < len) {
+    int av = st->available();
+    if (av > 0) {
+      int n = st->readBytes(buf, min(av, (int)sizeof buf));
+      if (n > 0) { out.concat(buf, n); got += n; last = millis(); }
+    } else {
+      if (!st->connected()) break;
+      if (millis() - last > 15000) { err = "reply stopped at " + String(got) + "/" + String(len); return false; }
+      delay(2);
+    }
+  }
+  if (len > 0 && got < len) { err = "reply cut at " + String(got) + "/" + String(len); return false; }
+  return true;
+}
+// Ask the GitHub API, read the reply, keep only the fields in `filter`.
 static bool ghJson(const String& path, JsonDocument& filter, JsonDocument& d, SmResult& r) {
   NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(15);
   HTTPClient h; h.setTimeout(15000); h.setUserAgent("SpoolDial/" FW_VERSION);
@@ -799,9 +820,10 @@ static bool ghJson(const String& path, JsonDocument& filter, JsonDocument& d, Sm
   if (!h.begin(cl, "https://api.github.com/repos/" UPDATE_REPO + path)) { r.err = "Update check failed"; return false; }
   int code = h.GET();
   if (code != 200) { r.err = code == 404 ? "No release published yet" : "Update check error " + String(code); h.end(); return false; }
-  DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(filter));
-  h.end();
-  if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return false; }
+  String body; bool ok = readBody(h, body, r.err); h.end();
+  if (!ok) return false;
+  DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(filter));
+  if (e) { r.err = String("Update info unreadable (") + e.c_str() + ", " + String(body.length()) + " B)"; return false; }
   return true;
 }
 static void checkUpdate(SmResult& r, bool beta) {
@@ -817,7 +839,7 @@ static void checkUpdate(SmResult& r, bool beta) {
   } else {                                         // beta channel: newest of the recent pre-releases
     JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
     f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; if (!ghJson("/releases?per_page=8", f, d, r)) return;
+    JsonDocument d; if (!ghJson("/releases?per_page=4", f, d, r)) return;
     long long best = -1;
     for (JsonObject rel : d.as<JsonArray>()) {
       if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;

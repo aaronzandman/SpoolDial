@@ -27,7 +27,7 @@
 #define DEFAULT_WIFI_PASS ""
 #endif
 
-#define FW_VERSION "2.0.2"
+#define FW_VERSION "2.0.3"
 #define UPDATE_REPO "aaronzandman/SpoolDial"
 
 static M5Canvas cv(&M5Dial.Display);
@@ -62,18 +62,40 @@ static long long verKey(String v) {               // "v2.0.0" > "v2.0.0-beta.4" 
   if (dash >= 0) { String t = v.substring(dash + 1); int k = t.length(); while (k > 0 && isDigit(t[k - 1])) k--; pre = t.substring(k).toInt(); if (pre > 998) pre = 998; }
   return ((a * 1000LL + b) * 1000LL + c) * 1000LL + pre;
 }
-// Ask the GitHub API and parse the reply as it streams in, keeping only the fields in `filter`:
-// the release list is ~40 KB, too big to hold in memory next to the screen buffer.
+// Read the whole reply body ourselves: chunked reads with our own timeout, length checked.
+static bool readBody(HTTPClient& h, String& out, String& err) {
+  int len = h.getSize();                           // -1 when the server does not say
+  if (len > 60000) { err = "reply too big (" + String(len) + ")"; return false; }
+  NetworkClient* st = h.getStreamPtr();
+  out = String();
+  if (!out.reserve(len > 0 ? len + 1 : 24000)) { err = "no memory for reply (" + String(len) + ")"; return false; }
+  char buf[512]; int got = 0; uint32_t last = millis();
+  while (len < 0 || got < len) {
+    int av = st->available();
+    if (av > 0) {
+      int n = st->readBytes(buf, min(av, (int)sizeof buf));
+      if (n > 0) { out.concat(buf, n); got += n; last = millis(); }
+    } else {
+      if (!st->connected()) break;
+      if (millis() - last > 15000) { err = "reply stopped at " + String(got) + "/" + String(len); return false; }
+      delay(2);
+    }
+  }
+  if (len > 0 && got < len) { err = "reply cut at " + String(got) + "/" + String(len); return false; }
+  return true;
+}
+// Ask the GitHub API, read the reply, keep only the fields in `filter`.
 static bool ghJson(const String& path, JsonDocument& filter, JsonDocument& d, String& err) {
   NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(15);
   HTTPClient h; h.setTimeout(15000); h.setUserAgent("SpoolDial/" FW_VERSION);
-  h.useHTTP10(true);                               // plain body, no chunk markers in the stream
+  h.useHTTP10(true);                               // plain body, no chunk markers
   if (!h.begin(cl, String("https://api.github.com/repos/" UPDATE_REPO) + path)) { err = "Update check failed"; return false; }
   int code = h.GET();
   if (code != 200) { err = code == 404 ? "Nothing published yet" : "Update check error " + String(code); h.end(); return false; }
-  DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(filter));
-  h.end();
-  if (e) { err = String("Update info unreadable (") + e.c_str() + ")"; return false; }
+  String body; bool ok = readBody(h, body, err); h.end();
+  if (!ok) return false;
+  DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(filter));
+  if (e) { err = String("Update info unreadable (") + e.c_str() + ", " + String(body.length()) + " B)"; return false; }
   return true;
 }
 // beta: newest pre-release; release: GitHub's latest (never a pre-release)
@@ -88,7 +110,7 @@ static bool checkChannel(bool beta, String& tag, String& url, String& err) {
   } else {
     JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
     f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; if (!ghJson("/releases?per_page=8", f, d, err)) return false;
+    JsonDocument d; if (!ghJson("/releases?per_page=4", f, d, err)) return false;
     long long best = -1;
     for (JsonObject rel : d.as<JsonArray>()) {
       if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;
@@ -162,9 +184,10 @@ static bool updateFrom(bool beta, bool force, bool show, String& err) {
   if (WiFi.status() != WL_CONNECTED) { err = "Wi-Fi not connected"; return false; }
   if (show) directMsg(beta ? "Finding the newest beta..." : "Checking for updates...", "one moment");
   String tag, url;
-  if (!checkChannel(beta, tag, url, err)) return false;
-  if (!force && verKey(tag) <= verKey(FW_VERSION)) { err = "Up to date (v" FW_VERSION ")"; return false; }
-  cv.deleteSprite();                              // memory for the TLS download
+  cv.deleteSprite();                              // the screen buffer (115 KB) makes room for TLS + the reply
+  bool ok = checkChannel(beta, tag, url, err);
+  if (ok && !force && verKey(tag) <= verKey(FW_VERSION)) { err = "Up to date (v" FW_VERSION ")"; ok = false; }
+  if (!ok) { if (!cv.createSprite(240, 240)) ESP.restart(); return false; }
   directMsg("Installing " + tag, "keep the Dial powered"); progress(0); tone(2400, 60);
   for (int attempt = 1; attempt <= 3; attempt++) {
     if (downloadOnce(url, err)) { directMsg("Installed " + tag, "restarting...", TFT_GREENYELLOW); progress(100); tone(3200, 120); delay(1200); ESP.restart(); }
