@@ -15,7 +15,7 @@ to Spoolman over Wi-Fi.
 - **2.0.0** is, for now, a placeholder in `StandBy/`: an animated "Please stand by" test card that
   says SpoolDial is still in beta. Hold the dial for its settings (Auto update, Beta updates);
   turning Beta updates on installs the newest beta. It also has a few channels to flip through with
-  the dial, including a small game. It shares the Dial's saved settings and Wi-Fi.
+  the dial (1-20), with a few surprises. It shares the Dial's saved settings and Wi-Fi.
 - The early v1.6.0-v1.8.2 went out as normal releases; they count as betas.
 
 ## Updates

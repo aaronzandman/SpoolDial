@@ -3,7 +3,7 @@
 // SpoolDial is still in beta. Until the first real release is ready, the release channel carries
 // this placeholder: an animated TV test card that says so, with a few channels to flip through.
 //
-//   turn the dial ..... change channel (3 = test card, 4 = colour bars, 7 = Circle Pong, ...)
+//   turn the dial ..... change channel 1-20 (3 = test card, 4 = colour bars, a few surprises)
 //   press / tap ....... the note about the beta (on the test card); channel actions elsewhere
 //   hold 1 s .......... settings: Auto update, Beta updates
 //
@@ -27,7 +27,7 @@
 #define DEFAULT_WIFI_PASS ""
 #endif
 
-#define FW_VERSION "2.0.1"
+#define FW_VERSION "2.0.2"
 #define UPDATE_REPO "aaronzandman/SpoolDial"
 
 static M5Canvas cv(&M5Dial.Display);
@@ -271,13 +271,13 @@ static void drawInfomercial(uint32_t ms) {        // channel 11
   if ((ms / 500) % 2) { cv.setFont(&fonts::FreeSansBold12pt7b); cv.setTextColor(TFT_YELLOW); cv.drawString("COMING SOON", 120, 170); }
   cv.setFont(&fonts::Font2); cv.setTextColor(0xE71C); cv.drawString("SpoolDial 2.0 - operators standing by", 120, 198);
 }
-static void drawAnswer(uint32_t ms) {             // channel 42
+static void drawAnswer(uint32_t ms) {             // channel 12 (the answer is still 42)
   cv.fillSprite(TFT_BLACK); cv.setTextDatum(middle_center);
   cv.setFont(&fonts::Font7); cv.setTextColor(0x07E0); cv.drawString("42", 120, 100);
   cv.setFont(&fonts::Font2); cv.setTextColor(TFT_WHITE);
   cv.drawString("The answer. The question:", 120, 150); cv.drawString("how much filament is left?", 120, 168);
 }
-static void drawEnd(uint32_t ms) {                // channel 99
+static void drawEnd(uint32_t ms) {                // channel 20, the last one
   cv.fillSprite(TFT_BLACK); cv.setTextDatum(middle_center);
   cv.setFont(&fonts::FreeSansBold9pt7b); cv.setTextColor(TFT_ORANGE); cv.drawString("End of the dial!", 120, 96);
   cv.setFont(&fonts::Font2); cv.setTextColor(TFT_WHITE); cv.drawString("You turned it all the way.", 120, 124);
@@ -286,55 +286,6 @@ static void drawEnd(uint32_t ms) {                // channel 99
 static void drawNoSignal(uint32_t ms) {
   cv.fillSprite(TFT_BLACK); drawNoise(2600);
   cv.setTextDatum(middle_center); cv.setFont(&fonts::FreeSansBold9pt7b); outlinedText("NO SIGNAL", 120, 120, TFT_WHITE, TFT_BLACK, 1);
-}
-
-// channel 7: Circle Pong - keep the ball inside the ring with the paddle on the dial
-static bool pPlaying = false, pOver = false; static float pBx, pBy, pVx, pVy, pPad = 90; static int pScore = 0, pBest = 0;
-static const float P_R = 106, P_HALF = 24;
-static void pongStart() {
-  pBx = 120; pBy = 120; float a = random(360) * 0.01745f; pVx = cosf(a) * 95; pVy = sinf(a) * 95;
-  pScore = 0; pPlaying = true; pOver = false; tone(1800, 40);
-}
-static void pongStep(float dt, int raw) {
-  pPad += raw * 4.5f; while (pPad < 0) pPad += 360; while (pPad >= 360) pPad -= 360;
-  if (!pPlaying) return;
-  pBx += pVx * dt; pBy += pVy * dt;
-  float dx = pBx - 120, dy = pBy - 120, d = sqrtf(dx * dx + dy * dy);
-  if (d >= P_R - 5) {
-    float a = atan2f(dy, dx) * 57.2958f; if (a < 0) a += 360;
-    float diff = a - pPad; while (diff > 180) diff -= 360; while (diff < -180) diff += 360;
-    if (fabsf(diff) <= P_HALF + 4) {
-      float nx = dx / d, ny = dy / d, dot = pVx * nx + pVy * ny;
-      if (dot > 0) {
-        pVx -= 2 * dot * nx; pVy -= 2 * dot * ny;
-        float sp = sqrtf(pVx * pVx + pVy * pVy) * 1.05f, tw = diff * 0.02f;   // edge hits send it off at an angle
-        float va = atan2f(pVy, pVx) + tw; pVx = cosf(va) * sp; pVy = sinf(va) * sp;
-        pScore++; tone(1400 + min(pScore, 30) * 40, 30);
-      }
-      pBx = 120 + nx * (P_R - 6); pBy = 120 + ny * (P_R - 6);
-    } else if (d > P_R + 8) {
-      pPlaying = false; pOver = true; tone(300, 300);
-      if (pScore > pBest) { pBest = pScore; prefs.putInt("pongbest", pBest); }
-    }
-  }
-}
-static void drawPong(uint32_t ms) {
-  cv.fillSprite(TFT_BLACK);
-  cv.drawCircle(120, 120, (int)P_R + 10, 0x2104);
-  cv.setTextDatum(middle_center);
-  if (pPlaying || pOver) { cv.setFont(&fonts::Font7); cv.setTextColor(0x18C3); cv.drawString(String(pScore), 120, 120); }
-  cv.fillArc(120, 120, (int)P_R + 9, (int)P_R + 3, pPad - P_HALF, pPad + P_HALF, 0x07E0);
-  if (pPlaying) cv.fillCircle((int)pBx, (int)pBy, 5, TFT_WHITE);
-  cv.setFont(&fonts::FreeSansBold9pt7b);
-  if (!pPlaying && !pOver) {
-    cv.setTextColor(0x07E0); cv.drawString("CIRCLE PONG", 120, 92);
-    cv.setFont(&fonts::Font2); cv.setTextColor(TFT_WHITE); cv.drawString("press to play", 120, 122);
-    cv.setTextColor(0x8410); cv.drawString("turn the dial to move", 120, 142); cv.drawString("best " + String(pBest), 120, 162);
-  } else if (pOver) {
-    cv.setTextColor(TFT_ORANGE); cv.drawString("GAME OVER", 120, 78);
-    cv.setFont(&fonts::Font2); cv.setTextColor(TFT_WHITE); cv.drawString("best " + String(pBest), 120, 160);
-    cv.setTextColor(0x8410); cv.drawString("press to play again", 120, 178);
-  }
 }
 
 // ------------------------------------------------------------------ screens and state
@@ -397,20 +348,18 @@ static void drawConfirm() {
 }
 
 static void setChannel(int c) {
-  if (c < 2) c = 99; if (c > 99) c = 2;
+  if (c < 1) c = 20; if (c > 20) c = 1;
   chan = c; staticUntil = millis() + 280; osdUntil = millis() + 1800; tone(160, 25);
   if (chan == 9) fcIdx = random(sizeof FORECAST / sizeof FORECAST[0]);
-  if (chan != 7) { pPlaying = false; pOver = false; }
 }
 static void showMsg(const String& m) { msg = m; msgUntil = millis() + 5000; }
 
 static void handleTv(int raw, bool click, bool tap) {
-  bool inGame = chan == 7 && pPlaying;
   if (popupUntil > millis()) {                       // the note: any press closes it
     if (click || tap) { popupUntil = 0; tone(2400, 20); }
     detents(raw); return;
   }
-  if (!inGame) { int st = detents(raw); if (st) setChannel(chan + st); }
+  int st = detents(raw); if (st) setChannel(chan + st);
   if (!(click || tap)) return;
   switch (chan) {
     case 3:
@@ -420,7 +369,6 @@ static void handleTv(int raw, bool click, bool tap) {
       }
       popupUntil = millis() + 15000; tone(2400, 20); break;
     case 4: tone(1000, 400); break;
-    case 7: if (!pPlaying) pongStart(); break;
     case 9: fcIdx = (fcIdx + 1) % (sizeof FORECAST / sizeof FORECAST[0]); tone(2000, 20); break;
     default: popupUntil = millis() + 15000; tone(2400, 20); break;
   }
@@ -448,7 +396,7 @@ void setup() {
   M5Dial.begin(c, true, false);
   M5Dial.BtnA.setHoldThresh(1000);
   prefs.begin("spooldial", false);
-  loadCfg(); pBest = prefs.getInt("pongbest", 0);
+  loadCfg();
   M5Dial.Display.setRotation(cfg.rot180 ? 2 : 0); M5Dial.Display.setBrightness(cfg.bright);
   M5Dial.Speaker.setVolume(cfg.vol);
   cv.setColorDepth(16); cv.createSprite(240, 240);
@@ -466,7 +414,6 @@ void setup() {
 void loop() {
   M5Dial.update();
   uint32_t now = millis();
-  static uint32_t last = now; float dt = min(0.05f, (now - last) / 1000.0f); last = now;
   auto t = M5Dial.Touch.getDetail();
   bool click = M5Dial.BtnA.wasClicked(), tap = t.wasClicked(), hold = M5Dial.BtnA.wasHold();
   int raw = encRaw();
@@ -479,10 +426,9 @@ void loop() {
   if (mode == M_TV) handleTv(raw, click, tap);
   else if (mode == M_SET) handleSettings(raw, click, tap);
   else { detents(raw); handleConfirm(click, tap); }
-  if (chan == 7 && mode == M_TV && popupUntil <= now) pongStep(dt, pPlaying ? raw : 0);
 
   // daily update check: release channel installs only newer; beta channel always moves to the beta
-  if (cfg.autoUpdate && (int32_t)(now - nextCheck) > 0 && mode == M_TV && !(chan == 7 && pPlaying)) {
+  if (cfg.autoUpdate && (int32_t)(now - nextCheck) > 0 && mode == M_TV) {
     nextCheck = now + 24UL * 3600UL * 1000UL;
     String err;
     if (WiFi.status() != WL_CONNECTED) nextCheck = now + 60000;
@@ -496,11 +442,10 @@ void loop() {
     switch (chan) {
       case 3: drawTestCard(now); break;
       case 4: drawBars(now); break;
-      case 7: drawPong(now); break;
       case 9: drawForecast(now); break;
       case 11: drawInfomercial(now); break;
-      case 42: drawAnswer(now); break;
-      case 99: drawEnd(now); break;
+      case 12: drawAnswer(now); break;
+      case 20: drawEnd(now); break;
       default: drawNoSignal(now); break;
     }
     if (now < rollUntil) drawRoll(now);
