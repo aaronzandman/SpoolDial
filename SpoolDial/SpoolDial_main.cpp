@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.8"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.9"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -2031,14 +2031,15 @@ static void autoWeighNow(ReaderState& p) {
     if (t.weightG < 0 || abs(wg - t.weightG) >= 2) {      // only rewrite when the weight really changed
       if (p.r == &rfidExt) exPortA();
       String err;
-      if (selectAgain(p) && writeTagData(*p.r, t, wg, t.smId >= 0 ? t.smId : (cfg.wSpool ? sid : -1), err)) what = String(wg) + " g on tag";
+      if (selectAgain(p) && writeTagData(*p.r, t, wg, t.smId >= 0 ? t.smId : (cfg.wSpool ? sid : -1), err)) what = String(wg) + " g: tag";
       else what = "tag: " + (err.length() ? err : String("moved"));
       p.r->PICC_HaltA();
       aw.t.weightG = wg;
-    } else what = String(wg) + " g (tag up to date)";
-  } else if (tare <= 0) what = "no empty-spool weight for " + (t.brand.length() ? t.brand : String("this brand"));
-  if (smOn && sid >= 0 && smQueue(J_MEASURE, sid, "", 0, true)) what += (what.length() ? " + " : "") + String("Spoolman #") + String(sid);
-  if (what.length()) { setStatus("Weighed: " + what, what.indexOf("tag:") >= 0 || tare <= 0 ? 0xFFC040 : 0x40E060, 5000); tagSnd(2600, 60); }
+    } else what = String(wg) + " g: tag ok";
+  } else if (tare <= 0) what = "set " + (t.brand.length() ? t.brand : String("brand")) + " empty wt";
+  if (smOn && sid >= 0 && smQueue(J_MEASURE, sid, "", 0, true)) what += (what.length() ? " + " : "") + String("#") + String(sid);
+  // short enough for the status line (~24 characters fit across the top of the round screen)
+  if (what.length()) { setStatus("Weighed " + what, what.indexOf("tag:") >= 0 || tare <= 0 ? 0xFFC040 : 0x40E060, 5000); tagSnd(2600, 60); }
 }
 
 static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
