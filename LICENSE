@@ -1,0 +1,34 @@
+SpoolDial
+Copyright (c) 2026 Aaron Zandman
+
+SpoolDial is free to build and use for yourself, but not to sell.
+Different parts of this repository are under different licenses:
+
+1. Firmware and source code (SpoolDial/, StandBy/, .github/ and other code files):
+   PolyForm Noncommercial License 1.0.0
+   Full text: LICENSES/PolyForm-Noncommercial-1.0.0.md
+   https://polyformproject.org/licenses/noncommercial/1.0.0
+
+   Required Notice: Copyright (c) 2026 Aaron Zandman (https://github.com/aaronzandman/SpoolDial)
+
+2. 3D models, images and documentation (hardware/, docs/, README files and the user guide):
+   Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+   Full text: LICENSES/CC-BY-NC-SA-4.0.txt
+   https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+In short:
+- You may download, print, build, use and modify SpoolDial for personal, educational, research
+  and other noncommercial purposes.
+- You may share it and your modified versions noncommercially, crediting "SpoolDial by Aaron
+  Zandman" with a link to this repository; shared changes to the 3D models and documentation must
+  use the same CC BY-NC-SA 4.0 license.
+- You may not sell SpoolDial, its firmware, printed parts, kits or assembled stations, or use it in
+  any other commercial way, without written permission. For a commercial license, open an issue
+  or contact the author through GitHub.
+
+This summary is for convenience only; the license texts above are what apply.
+
+Third-party parts keep their own licenses: SpoolDial/ca_bundle.h contains public root
+certificates (Mozilla CA bundle, MPL 2.0), and the firmware is built with libraries such as the
+Arduino ESP32 core, M5Unified/M5Dial and ArduinoJson under their own licenses. The M5Stack product
+names and the OpenSpool tag format belong to their respective owners.

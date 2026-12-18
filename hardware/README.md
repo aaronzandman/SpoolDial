@@ -75,3 +75,9 @@ No brim needed except on the cradle if your bed is not holding well.
 - Tray lid to the load cell: 3 mm all round.
 
 ![side profile](v20/images/v20_side_profile.png)
+
+## License
+The 3D models and images are licensed under
+[CC BY-NC-SA 4.0](../LICENSES/CC-BY-NC-SA-4.0.txt): print and remix them for yourself, share
+remixes under the same license with credit to "SpoolDial by Aaron Zandman", but don't sell the
+files, prints, kits or assembled stations without written permission.

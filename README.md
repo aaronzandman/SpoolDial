@@ -76,3 +76,13 @@ set the selection, read/write tags, Spoolman actions), Wi-Fi, screen, sound, dev
 tags, scale (+ calibration), Spoolman, lists (materials, brands with empty-spool weights, colours,
 locations), security (page password, phone-setup password), updates & maintenance (update check,
 firmware upload, settings backup/restore, restart, factory reset). Backups leave passwords out.
+
+## License
+SpoolDial is free to build and use for yourself, but not to sell.
+- **Firmware and code:** [PolyForm Noncommercial 1.0.0](LICENSES/PolyForm-Noncommercial-1.0.0.md)
+- **3D models, images and docs:** [CC BY-NC-SA 4.0](LICENSES/CC-BY-NC-SA-4.0.txt)
+
+Selling the firmware, printed parts, kits or assembled stations needs written permission. See
+[`LICENSE`](LICENSE) for the details and third-party notices.
+
+Copyright (c) 2026 Aaron Zandman
