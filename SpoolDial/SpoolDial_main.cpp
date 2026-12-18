@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.3"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.4"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -1456,18 +1456,22 @@ static void applyScreen() {
   colorPrev = -1; needDraw = true;
 }
 
-// ---- weight in the chosen unit
+// ---- weight in the chosen unit, net of the empty spool. Works with or without Spoolman:
+// empty-spool weight = the linked Spoolman spool's, else the brand's (built-in list / learned).
+static float curTare() { return selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand); }
 static String fmtWeight() {
   if (scaleBus == SB_NONE) return "";
   if (!scaleOk) return "scale ?";
-  float t = selSpool >= 0 && smTare > 0 ? smTare : tareFor(selBrand);
+  if (grams < 10) return "scale empty";
+  float t = curTare();
   float net = t > 0 ? max(0.0f, grams - t) : grams;
+  const char* tag = t > 0 ? "net" : "gross";     // gross: no empty-spool weight known for this brand
   char b[32];
   if (cfg.unit == 2 && t > 0) {
     float full = selSpool >= 0 && smInitial > 0 ? smInitial : cfg.fullNet;
     snprintf(b, sizeof b, "%d %% left", (int)roundf(100.0f * net / max(1.0f, full)));
-  } else if (cfg.unit == 1) snprintf(b, sizeof b, t > 0 ? "%.2f kg left" : "%.2f kg", net / 1000.0f);
-  else snprintf(b, sizeof b, t > 0 ? "%d g left" : "%d g", (int)roundf(net));
+  } else if (cfg.unit == 1) snprintf(b, sizeof b, "%.2f kg %s", net / 1000.0f, tag);
+  else snprintf(b, sizeof b, "%d g %s", (int)roundf(net), tag);
   return b;
 }
 
@@ -1534,9 +1538,20 @@ static void drawHome() {
     canvas.setTextColor(c565(statusColor)); canvas.setFont(&fonts::Font2);
     canvas.drawString(statusText, 120, 44);
   } else {
-    String line = p ? "TAG READY" : "PLACE TAG";
-    String w = fmtWeight(); if (w.length()) line += "  -  " + w;
-    canvas.setFont(&fonts::Font2); canvas.setTextColor(p ? TFT_GREENYELLOW : C_DIM); canvas.drawString(line, 120, 44);
+    String w = fmtWeight();
+    if (w.length()) {                              // scale fitted: the weight is the headline, always
+      canvas.setFont(&fonts::FreeSansBold9pt7b);
+      bool gross = w.endsWith("gross");
+      canvas.setTextColor(w.startsWith("scale") ? C_DIM : gross ? 0xFE60 : TFT_WHITE);
+      canvas.drawString(w, 120, 45);
+      if (p) {                                     // tag on the reader: green dot left of the weight
+        int tw = canvas.textWidth(w);
+        canvas.fillCircle(120 - tw / 2 - 9, 45, 4, TFT_GREENYELLOW);
+      }
+    } else {
+      canvas.setFont(&fonts::Font2); canvas.setTextColor(p ? TFT_GREENYELLOW : C_DIM);
+      canvas.drawString(p ? "TAG READY" : "PLACE TAG", 120, 44);
+    }
   }
   const char* lab[4] = { "TYPE", "BRAND", "COLOR", "SPOOL" };
   for (int i = 0; i < nRows(); i++) {
