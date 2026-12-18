@@ -23,6 +23,10 @@ Full bill of materials, screws and filament: [`hardware/`](hardware/README.md). 
 supports are built into the models, flash the firmware, and tell us how it goes in
 [Issues](../../issues).
 
+## User guide
+[SpoolDial User Guide (PDF)](docs/SpoolDial-User-Guide.pdf): building the station, wiring, first start and every
+screen. There is also an [interactive version with a working on-screen Dial](https://claude.ai/artifact/DauKW6jejckmndEZYV212C).
+
 ## Install
 - **First time / USB:** flash `SpoolDial-merged.bin` from the latest release at offset 0x0
   (it holds the 8 MB partition table with two app slots for over-the-air updates).

@@ -24,8 +24,8 @@ Prices are Mouser US list prices for one unit (December 2026). They change, and 
 | 1 | M5Stack **Unit Mini Scales** | U177 | [170-U177](https://www.mouser.com/ProductDetail/M5Stack/U177) | $6.95 | 5 kg load cell. Comes with 4 M3 nuts and a 20 cm Grove cable |
 | 1 | M5Stack **Unit RFID 2** | U031-B | [170-U031-B](https://www.mouser.com/ProductDetail/M5Stack/U031-B) | $4.95 | Reads and writes the spool tags. Comes with a 20 cm Grove cable |
 | | **Electronics total** | | | **$46.80** | |
-| 1 | USB-C cable + 5 V USB power supply (1 A or more) | | [search](https://www.mouser.com/c/?q=USB%20C%20cable) | | Any you already have will do |
-| 10+ | NFC tags, **NTAG215 or NTAG216**, 25-30 mm round stickers | | [search](https://www.mouser.com/c/?q=NTAG215) | | One per spool. Often cheaper in packs of 50-100 elsewhere. Anti-metal tags only for metal spools |
+| 1 | USB-C cable + 5 V USB power supply (1 A or more) | | | | Any you already have will do |
+| 10+ | NFC tags, **NTAG215 or NTAG216**, 25-30 mm round stickers | | | | One per spool. Often cheaper in packs of 50-100. Anti-metal tags only for metal spools |
 
 ### Screws (M3)
 | Qty | Screw | Where | Mouser |
