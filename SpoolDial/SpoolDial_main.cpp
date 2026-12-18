@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.6"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.7"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -84,7 +84,7 @@ struct Cfg {
   bool startDefaults = false; String defMat = "PLA", defBrand = "Generic"; uint32_t defRgb = 0x2D9E59;
   bool readReplace = true;
   // tags
-  bool autoRead = true, wWeight = true, wSpool = true, wTemps = true, protect = false, batch = false;
+  bool autoRead = true, autoWeigh = true, wWeight = true, wSpool = true, wTemps = true, protect = false, batch = false;
   // scale
   int unit = 0; float cal = 1.0f; int fullNet = 1000;       // unit: 0 g, 1 kg, 2 %
   // spoolman
@@ -312,7 +312,7 @@ static void setTare(int, float g) {
 }
 // ---------------------------------------------------------------- NFC / OpenSpool
 static int lastWrittenG = -1;
-struct TagInfo { bool ok; String mat, col, brand; String uid; String err; int weightG = -1; int smId = -1; };
+struct TagInfo { bool ok; String mat, col, brand; String uid; String err; int weightG = -1; int smId = -1; int tmin = 0, tmax = 0; };
 
 static String uidStr(const Rc522::Uid& u) {
   String s; char b[4];
@@ -370,6 +370,8 @@ static TagInfo decodeOpenSpool(const uint8_t* d, int n) {
   t.brand = String((const char*)(j["brand"] | "")); t.brand.trim();
   if (!j["weight_g"].isNull()) t.weightG = j["weight_g"].as<int>();   // SpoolDial extras (others ignore them)
   if (!j["spoolman_id"].isNull()) t.smId = j["spoolman_id"].as<int>();
+  auto num = [](JsonVariant v) { return v.is<const char*>() ? String(v.as<const char*>()).toInt() : v.as<int>(); };
+  t.tmin = num(j["min_temp"]); t.tmax = num(j["max_temp"]);
   t.ok = true;
   return t;
 }
@@ -554,7 +556,7 @@ static void cfgToJson(JsonDocument& d, bool withSecrets) {
   a["dial"] = cfg.clkDial; a["touch"] = cfg.clkTouch; a["tag"] = cfg.sndTag;
   JsonObject df = d["defaults"].to<JsonObject>(); df["useAtStart"] = cfg.startDefaults; df["mat"] = cfg.defMat;
   df["brand"] = cfg.defBrand; df["color"] = hex6(cfg.defRgb); df["readReplaces"] = cfg.readReplace;
-  JsonObject t = d["tags"].to<JsonObject>(); t["autoRead"] = cfg.autoRead; t["weight"] = cfg.wWeight;
+  JsonObject t = d["tags"].to<JsonObject>(); t["autoRead"] = cfg.autoRead; t["autoWeigh"] = cfg.autoWeigh; t["weight"] = cfg.wWeight;
   t["spool"] = cfg.wSpool; t["temps"] = cfg.wTemps; t["protect"] = cfg.protect; t["batch"] = cfg.batch;
   JsonObject sc = d["scale"].to<JsonObject>(); sc["unit"] = cfg.unit; sc["cal"] = cfg.cal; sc["fullNet"] = cfg.fullNet;
   JsonObject sm = d["spoolman"].to<JsonObject>(); sm["on"] = cfg.smOn; sm["url"] = cfg.smUrl;
@@ -584,7 +586,7 @@ static void cfgFromJson(JsonVariantConst d) {      // partial updates allowed: o
   JsonVariantConst df = d["defaults"]; getIf(df["useAtStart"], cfg.startDefaults); getIf(df["mat"], cfg.defMat);
   getIf(df["brand"], cfg.defBrand); if (!df["color"].isNull()) cfg.defRgb = hexToRgb(df["color"].as<String>());
   getIf(df["readReplaces"], cfg.readReplace);
-  JsonVariantConst t = d["tags"]; getIf(t["autoRead"], cfg.autoRead); getIf(t["weight"], cfg.wWeight);
+  JsonVariantConst t = d["tags"]; getIf(t["autoRead"], cfg.autoRead); getIf(t["autoWeigh"], cfg.autoWeigh); getIf(t["weight"], cfg.wWeight);
   getIf(t["spool"], cfg.wSpool); getIf(t["temps"], cfg.wTemps); getIf(t["protect"], cfg.protect); getIf(t["batch"], cfg.batch);
   JsonVariantConst sc = d["scale"]; getIf(sc["unit"], cfg.unit); getIf(sc["cal"], cfg.cal); getIf(sc["fullNet"], cfg.fullNet);
   JsonVariantConst sm = d["spoolman"]; getIf(sm["on"], cfg.smOn); getIf(sm["url"], cfg.smUrl);
@@ -1234,7 +1236,7 @@ const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimA
 ["Device",[["name","Device name (also sets NAME.local and the phone-setup network)","text"]]],
 ["Defaults",[["defaults.useAtStart","Start with these (otherwise the last used)","bool"],["defaults.mat","Default type","list","mats"],
 ["defaults.brand","Default brand","list","brands"],["defaults.color","Default colour","list","colors"],["defaults.readReplaces","Reading a tag replaces the selection (off = only shows it)","bool"]]],
-["Tags",[["tags.autoRead","Read tags automatically when placed","bool"],["tags.weight","Write remaining weight","bool"],["tags.spool","Write Spoolman spool #","bool"],
+["Tags",[["tags.autoRead","Read tags automatically when placed","bool"],["tags.autoWeigh","Auto-weigh: once a read tag's weight is steady, update the tag and Spoolman","bool"],["tags.weight","Write remaining weight","bool"],["tags.spool","Write Spoolman spool #","bool"],
 ["tags.temps","Write print temperatures","bool"],["tags.protect","Protect written tags (press WRITE twice to overwrite)","bool"],["tags.batch","Batch mode","bool"]]],
 ["Scale",[["scale.unit","Units","sel",["grams","kg","% left"]],["scale.fullNet","Full spool net weight, g (for %)","num"]]],
 ["Spoolman",[["spoolman.on","Spoolman on","bool"],["spoolman.url","Address, e.g. http://192.168.0.50:7912","text"],["spoolman.autoSend","Send the weight on every tag write","bool"],
@@ -1451,7 +1453,7 @@ static void apStop() {
 // Lists: turn or tap to move, press or tap the middle to choose. Hold the dial = back.
 // Hold the dial on the home screen = Settings.
 enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_SETGRP, UI_TEXT, UI_SCAN, UI_AP,
-              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING };
+              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO };
 static UiMode ui = UI_HOME;
 static int homeCur = 0;
 static int pickCursor = 0;
@@ -1633,12 +1635,12 @@ static const Item G_ITEMS[G_COUNT][8] = {
   { {"Brightness", K_NUM}, {"Dim after", K_NUM}, {"Dimmed level", K_NUM}, {"Screen off after", K_NUM}, {"Rotate 180", K_TOGGLE} },
   { {"Sound", K_TOGGLE}, {"Volume", K_NUM}, {"Dial clicks", K_TOGGLE}, {"Touch sounds", K_TOGGLE}, {"Tag sounds", K_TOGGLE} },
   { {"Auto-read tags", K_TOGGLE}, {"Reading replaces selection", K_TOGGLE}, {"Write weight", K_TOGGLE},
-    {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE} },
+    {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE}, {"Auto-weigh", K_TOGGLE} },
   { {"Units", K_CHOICE}, {"Zero scale", K_ACTION}, {"Full spool (g)", K_NUM}, {"Calibrate", K_INFO} },
   { {"Auto update", K_TOGGLE}, {"Beta updates", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
   { {"Name", K_ACTION}, {"Lists, backup, security", K_INFO}, {"Restart", K_ACTION}, {"Factory reset", K_ACTION} },
 };
-static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 7, 4, 4, 4 };
+static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 8, 4, 4, 4 };
 static int curGroup = 0;
 static String hostName();
 
@@ -1666,7 +1668,7 @@ static String itemValue(int g, int i) {
     case G_TAGS: switch (i) {
       case 0: return onOff(cfg.autoRead); case 1: return cfg.readReplace ? "Yes" : "Only show";
       case 2: return onOff(cfg.wWeight); case 3: return onOff(cfg.wSpool); case 4: return onOff(cfg.wTemps);
-      case 5: return onOff(cfg.protect); case 6: return onOff(cfg.batch); } break;
+      case 5: return onOff(cfg.protect); case 6: return onOff(cfg.batch); case 7: return onOff(cfg.autoWeigh); } break;
     case G_SCALE: switch (i) {
       case 0: return cfg.unit == 0 ? "grams" : cfg.unit == 1 ? "kg" : "% left";
       case 1: return "tap to zero"; case 2: return String(cfg.fullNet); case 3: return "on the web page"; } break;
@@ -1993,8 +1995,50 @@ static void writeNow() {
     }
   }
 }
+// ---- auto-weigh: a tag was read and the weight has settled -> weight onto that tag and to Spoolman.
+// Once per placement; the tag keeps its own material / colour / brand / temperatures.
+struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; };
+static AutoWeigh aw;
+static int stableRef = INT_MIN; static uint32_t stableSince = 0;   // scale steady (within 2 g) since
+static bool writeTagData(Rc522& r, const TagInfo& t, int wg, int sid, String& err) {
+  if (!isNtag(r)) { err = "Not an NTAG tag"; return false; }
+  int cap = ccBytes(r);
+  if (cap <= 0) { err = cap < 0 ? "Read failed - hold still" : "Tag not NDEF formatted"; return false; }
+  uint8_t data[220];
+  int n = encodeOpenSpool(data, min(cap, (int)sizeof data), t.mat, t.col, t.brand, t.tmin, t.tmax, wg, sid);
+  if (n < 0 && sid >= 0) n = encodeOpenSpool(data, min(cap, (int)sizeof data), t.mat, t.col, t.brand, t.tmin, t.tmax, wg, -1);
+  if (n < 0) { err = "Tag too small"; return false; }
+  for (int off = 0; off < n; off += 4)
+    if (r.MIFARE_Ultralight_Write(4 + off / 4, data + off, 4) != Rc522::STATUS_OK) { err = "Write failed - hold still"; return false; }
+  uint8_t back[224]; int vl = min(((n + 15) / 16) * 16, (int)sizeof back);
+  if (!readPages(r, 4, back, vl)) { err = "Verify read failed"; return false; }
+  TagInfo v = decodeOpenSpool(back, vl);
+  if (!v.ok || v.weightG != wg) { err = "Verify failed"; return false; }
+  return true;
+}
+static void autoWeighNow(ReaderState& p) {
+  const TagInfo& t = aw.t;
+  int sid = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == aw.uid ? selSpool : -1);
+  float tare = (sid >= 0 && sid == selSpool && smTare > 0) ? smTare : tareForName(t.brand);
+  String what;
+  if (cfg.wWeight && tare > 0 && grams > tare + 2) {
+    int wg = (int)roundf(grams - tare);
+    if (t.weightG < 0 || abs(wg - t.weightG) >= 2) {      // only rewrite when the weight really changed
+      if (p.r == &rfidExt) exPortA();
+      String err;
+      if (selectAgain(p) && writeTagData(*p.r, t, wg, t.smId >= 0 ? t.smId : (cfg.wSpool ? sid : -1), err)) what = String(wg) + " g on tag";
+      else what = "tag: " + (err.length() ? err : String("moved"));
+      p.r->PICC_HaltA();
+      aw.t.weightG = wg;
+    } else what = String(wg) + " g (tag up to date)";
+  } else if (tare <= 0) what = "no empty-spool weight for " + (t.brand.length() ? t.brand : String("this brand"));
+  if (smOn && sid >= 0 && smQueue(J_MEASURE, sid, "", 0, true)) what += (what.length() ? " + " : "") + String("Spoolman #") + String(sid);
+  if (what.length()) { setStatus("Weighed: " + what, what.indexOf("tag:") >= 0 || tare <= 0 ? 0xFFC040 : 0x40E060, 5000); tagSnd(2600, 60); }
+}
+
 static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
   lastTagUid = uid; lastActivity = millis();
+  if (t.ok && cfg.autoWeigh && scaleBus != SB_NONE && !batch) { aw.armed = true; aw.uid = uid; aw.t = t; aw.at = millis(); }
   if (!t.ok) { setStatus(t.err + "  (" + uid.substring(0, 8) + ")", 0xFFC040, 4000); flash(0xFFC040, 400); tagSnd(1200, 80); return; }
   String info = t.mat + " " + colorName(t.col.length() == 6 ? strtoul(t.col.c_str(), nullptr, 16) : selRgb) + (t.brand.length() ? " " + t.brand : "");
   if (cfg.readReplace || manual) {
@@ -2057,7 +2101,7 @@ static void activateItem(int g, int i) {
     case G_TAGS:
       if (i == 0) cfg.autoRead = !cfg.autoRead; if (i == 1) cfg.readReplace = !cfg.readReplace;
       if (i == 2) cfg.wWeight = !cfg.wWeight; if (i == 3) cfg.wSpool = !cfg.wSpool; if (i == 4) cfg.wTemps = !cfg.wTemps;
-      if (i == 5) cfg.protect = !cfg.protect; if (i == 6) cfg.batch = !cfg.batch; saveCfg(); break;
+      if (i == 5) cfg.protect = !cfg.protect; if (i == 6) cfg.batch = !cfg.batch; if (i == 7) cfg.autoWeigh = !cfg.autoWeigh; saveCfg(); break;
     case G_SCALE:
       if (i == 0) { cfg.unit = (cfg.unit + 1) % 3; saveCfg(); }
       if (i == 1 && scaleBus != SB_NONE) { zeroScale(); setStatus("Scale zeroed", 0xFFFFFF, 1500); }
@@ -2244,6 +2288,30 @@ static void handleAdjust() {
   auto t = M5Dial.Touch.getDetail();
   if (M5Dial.BtnA.wasHold()) { *v = adjOrig; applyScreen(); applySound(); openGroup(curGroup, pickCursor); return; }
   if (M5Dial.BtnA.wasClicked() || t.wasReleased()) { saveCfg(); applyScreen(); applySound(); sndUi(3200, 30); openGroup(curGroup, pickCursor); }
+}
+
+// ---- start-up: clear the scale, then zero it
+static uint32_t zeroAskUntil = 0;
+static void drawZero() {
+  canvas.fillSprite(TFT_BLACK); canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_ORANGE); canvas.drawString("Zero the scale", 120, 58);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("Take everything off the", 120, 88); canvas.drawString("cradle (no spool), then", 120, 106);
+  canvas.drawString("press or tap to zero.", 120, 124);
+  canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(scaleOk ? 0x9CF3 : TFT_RED);
+  canvas.drawString(scaleOk ? "now " + String((int)roundf(grams)) + " g" : "scale ?", 120, 154);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
+  canvas.drawString("hold the dial to skip", 120, 184);
+  canvas.pushSprite(0, 0);
+}
+static void handleZero() {
+  encSteps();
+  auto t = M5Dial.Touch.getDetail();
+  if (M5Dial.BtnA.wasHold() || millis() > zeroAskUntil) { ui = UI_HOME; needDraw = true; setStatus("Scale not zeroed", 0xFFC040, 3000); return; }
+  if (M5Dial.BtnA.wasClicked() || t.wasReleased()) {
+    zeroScale(); stableRef = INT_MIN; ui = UI_HOME; needDraw = true;
+    setStatus("Scale zeroed", 0x40E060, 3000); sndUi(2600, 60);
+  }
 }
 
 static void handleConfirm() {
@@ -2436,6 +2504,7 @@ void setup() {
   if (intVer == 0x00 || intVer == 0xFF) snprintf(vb, sizeof vb, "Dial reader NOT FOUND (%02X)", intVer);
   else snprintf(vb, sizeof vb, "Reader OK%s%s", hasExt ? " +Port A" : "", scaleBus != SB_NONE ? " +scale" : "");
   setStatus(vb, (intVer == 0x00 || intVer == 0xFF) ? 0xFF5050 : 0xA0A0A0, 5000);
+  if (scaleBus != SB_NONE) { ui = UI_ZERO; zeroAskUntil = millis() + 120000; needDraw = true; }   // ask to clear + zero
   sndUi(2500, 40);
 }
 
@@ -2470,6 +2539,7 @@ void loop() {
     case UI_TEXT: handleText(); break;
     case UI_ADJUST: handleAdjust(); break;
     case UI_CONFIRM: handleConfirm(); break;
+    case UI_ZERO: handleZero(); break;
     default: handleList(); break;
   }
   if (web) web->handleClient();
@@ -2499,7 +2569,13 @@ void loop() {
     lastScale = now;
     bool ok = readScale(); exPortA();
     int g = (int)roundf(grams);
-    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME) needDraw = true; }
+    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME || ui == UI_ZERO) needDraw = true; }
+    if (!ok || abs(g - stableRef) > 2) { stableRef = g; stableSince = now; }
+  }
+  if (aw.armed && ui == UI_HOME && !busy && !jobPending) {
+    ReaderState* p = presentReader();
+    if (!p || p->uid != aw.uid) aw.armed = false;                    // tag taken away before it settled
+    else if (scaleOk && grams > 20 && now - stableSince >= 3000 && now - aw.at >= 1500) { aw.armed = false; autoWeighNow(*p); }
   }
   if (ui == UI_SCAN && scanN < 0) {
     int k = WiFi.scanComplete();
@@ -2533,6 +2609,7 @@ void loop() {
       case UI_TEXT: drawText(); break;
       case UI_ADJUST: drawAdjust(); break;
       case UI_CONFIRM: drawConfirm(); break;
+      case UI_ZERO: drawZero(); break;
       default: drawList(); break;
     }
   }
