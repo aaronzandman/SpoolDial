@@ -38,8 +38,10 @@
 #define DEFAULT_WIFI_SSID ""                 // no built-in network: set it with Phone setup
 #define DEFAULT_WIFI_PASS ""
 #include "Rc522.h"
+#include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
+#include <mbedtls/md.h>                      // HMAC-SHA256 for Snapmaker tag keys
 
-#define FW_VERSION "1.9.10"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.11"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -78,6 +80,7 @@ struct Cfg {
   // defaults
   bool startDefaults = false; String defMat = "PLA", defBrand = "Generic"; uint32_t defRgb = 0x2D9E59;
   bool readReplace = true;
+  bool autoZero = true;                     // quietly zero small drift on an empty cradle
   // tags
   bool autoRead = true, autoWeigh = true, wWeight = true, wSpool = true, wTemps = true, protect = false, batch = false;
   // scale
@@ -102,6 +105,11 @@ static std::vector<String> BRANDS;
 #define NMAT ((int)MATERIALS.size())
 #define NBRAND ((int)BRANDS.size())
 
+static String normBrand(const String& b) {            // "Bambu Lab" -> "bambulab"; "Bambu" counts as Bambu Lab
+  String o; for (char c : b) if (isalnum((unsigned char)c)) o += (char)tolower((unsigned char)c);
+  if (o == "bambu") o = "bambulab";
+  return o;
+}
 static void cfgDefaults() {
   cfg = Cfg();
   for (auto& m : DEF_MATS) cfg.mats.push_back(m);
@@ -124,6 +132,11 @@ static void buildLists() {
   if (SWATCHES.empty()) SWATCHES.push_back(BUILTIN_SW[0]);
   MATERIALS = cfg.mats; if (MATERIALS.empty()) MATERIALS.push_back(DEF_MATS[0]);
   BRANDS = cfg.brands; if (BRANDS.empty()) BRANDS.push_back("Generic");
+  for (auto& c : BRAND_CATALOG) {                       // then every other brand SpoolmanDB knows (weights built in)
+    bool have = false; String n = normBrand(c.name);
+    for (auto& b : BRANDS) if (normBrand(b) == n) { have = true; break; }
+    if (!have) BRANDS.push_back(c.name);
+  }
 }
 
 // current selection
@@ -243,7 +256,17 @@ static uint32_t statusColor = 0xFFFFFF;
 static uint32_t statusUntil = 0;
 static uint32_t flashColor = 0, flashUntil = 0;
 static bool needDraw = true;              // redraw only when something changed
+// live log: the last LOG_N lines, shown on the web page (Live log) and on the serial port
+#define LOG_N 80
+static String logBuf[LOG_N]; static int logHead = 0, logCount = 0; static uint32_t logSeq = 0;
+static void logLine(const String& m) {
+  uint32_t t = millis() / 1000; char ts[16];
+  snprintf(ts, sizeof ts, "%02lu:%02lu:%02lu ", (unsigned long)(t / 3600), (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
+  logBuf[logHead] = String(ts) + m; logHead = (logHead + 1) % LOG_N; if (logCount < LOG_N) logCount++; logSeq++;
+  Serial.println(logBuf[(logHead + LOG_N - 1) % LOG_N]);
+}
 static void setStatus(const String& s, uint32_t col, uint32_t ms = 3000) {
+  if (s != statusText || millis() >= statusUntil) logLine(s);
   statusText = s; statusColor = col; statusUntil = millis() + ms; needDraw = true;
 }
 static void flash(uint32_t col, uint32_t ms = 700) { flashColor = col; flashUntil = millis() + ms; needDraw = true; }
@@ -294,10 +317,15 @@ static void zeroScale() {
 // empty-spool weights, by brand name (user table; Spoolman's vendor weights when that option is on)
 static void saveCfg(); static float curTare();
 static std::vector<String> smVendorName; static std::vector<float> smVendorTare;
+static float catalogTare(const String& b) {
+  String n = normBrand(b); if (!n.length()) return 0;
+  for (auto& c : BRAND_CATALOG) if (normBrand(c.name) == n) return c.g;
+  return 0;
+}
 static float tareForName(const String& b) {
   if (cfg.smTares) for (size_t i = 0; i < smVendorName.size(); i++) if (smVendorName[i].equalsIgnoreCase(b) && smVendorTare[i] > 0) return smVendorTare[i];
-  for (size_t i = 0; i < cfg.brands.size(); i++) if (cfg.brands[i].equalsIgnoreCase(b)) return cfg.tares[i];
-  return 0;
+  for (size_t i = 0; i < cfg.brands.size(); i++) if (cfg.brands[i].equalsIgnoreCase(b) && cfg.tares[i] > 0) return cfg.tares[i];
+  return catalogTare(b);                             // not set by the user: the usual weight from SpoolmanDB
 }
 static float tareFor(int) { return tareForName(selBrandName); }
 static bool tareIsLearned(int) { return tareForName(selBrandName) > 0; }
@@ -307,7 +335,7 @@ static void setTare(int, float g) {
 }
 // ---------------------------------------------------------------- NFC / OpenSpool
 static int lastWrittenG = -1;
-struct TagInfo { bool ok; String mat, col, brand; String uid; String err; int weightG = -1; int smId = -1; int tmin = 0, tmax = 0; };
+struct TagInfo { bool ok; String mat, col, brand; String uid; String err; int weightG = -1; int smId = -1; int tmin = 0, tmax = 0; bool readOnly = false; String note; };
 
 static String uidStr(const Rc522::Uid& u) {
   String s; char b[4];
@@ -401,8 +429,58 @@ static int encodeOpenSpool(uint8_t* out, int cap, const String& mat, const Strin
 // is it an NTAG / Ultralight-type tag (SAK 0x00)?
 static bool isNtag(Rc522& r) { return r.uid.sak == 0x00; }
 
+// Snapmaker U1 factory spools: MIFARE Classic 1K. Each sector's key A is derived from the 4-byte UID
+// with HKDF-SHA256 (salt "Snapmaker_qwertyuiop[,.;]", info "key_a_<sector>"), first 6 bytes.
+// Read-only here: the data is signed by Snapmaker, so it can't be rewritten.
+static void hmac256(const uint8_t* key, size_t kl, const uint8_t* msg, size_t ml, uint8_t out[32]) {
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, kl, msg, ml, out);
+}
+static void snapKeyA(const uint8_t uid[4], int sector, uint8_t key[6]) {
+  static const char SALT[] = "Snapmaker_qwertyuiop[,.;]";
+  uint8_t prk[32], okm[32], info[16];
+  hmac256((const uint8_t*)SALT, sizeof SALT - 1, uid, 4, prk);
+  int n = snprintf((char*)info, sizeof info - 1, "key_a_%d", sector); info[n++] = 0x01;
+  hmac256(prk, 32, info, n, okm);
+  memcpy(key, okm, 6);
+}
+static const char* snapMain(int v) { static const char* M[] = { "", "PLA", "PETG", "ABS", "TPU", "PVA" }; return v >= 1 && v <= 5 ? M[v] : ""; }
+static const char* snapSub(int v) {
+  static const char* S[] = { "", "Basic", "Matte", "SnapSpeed", "Silk", "Support", "HF", "95A", "95A HF" };
+  return v >= 1 && v <= 8 ? S[v] : "";
+}
+static TagInfo readSnapmaker(Rc522& r) {
+  TagInfo t; t.ok = false; t.uid = uidStr(r.uid); t.readOnly = true;
+  if (r.uid.size != 4) { t.err = "Unknown MIFARE tag"; return t; }
+  uint8_t d[192]; memset(d, 0, sizeof d);              // sectors 0-2, data blocks only (trailers left 0)
+  bool ok = true;
+  for (int sec = 0; sec < 3 && ok; sec++) {
+    Rc522::MIFARE_Key k; snapKeyA(r.uid.uidByte, sec, k.keyByte);
+    if (r.PCD_Authenticate(Rc522::PICC_CMD_MF_AUTH_KEY_A, sec * 4 + 3, &k, &r.uid) != Rc522::STATUS_OK) { ok = false; break; }
+    for (int b = 0; b < 3; b++) {
+      byte tmp[18]; byte sz = sizeof tmp;
+      if (r.MIFARE_Read(sec * 4 + b, tmp, &sz) != Rc522::STATUS_OK) { ok = false; break; }
+      memcpy(d + sec * 64 + b * 16, tmp, 16);
+    }
+  }
+  r.PCD_StopCrypto1();
+  if (!ok) { t.err = "MIFARE tag, not a Snapmaker spool (or moved)"; return t; }
+  auto u16 = [&](int o) { return (int)(d[o] | (d[o + 1] << 8)); };
+  char vendor[17] = {0}; memcpy(vendor, d + 16, 16);
+  const char* mainT = snapMain(u16(66));
+  if (!*mainT) { t.err = "Snapmaker tag: unknown material " + String(u16(66)); return t; }
+  t.mat = mainT; t.brand = vendor[0] ? String(vendor) : String("Snapmaker");
+  char hx[7]; snprintf(hx, sizeof hx, "%02X%02X%02X", d[80], d[81], d[82]); t.col = hx;
+  t.tmax = u16(148); t.tmin = u16(150);
+  if (t.tmin > t.tmax) { int x = t.tmin; t.tmin = t.tmax; t.tmax = x; }
+  const char* sub = snapSub(u16(68));
+  t.note = String(sub) + (u16(130) > 0 ? String(*sub ? ", " : "") + String(u16(130)) + " g spool" : String(""));
+  t.ok = true;                                          // weight on the tag is the full spool, not what is left: not used
+  return t;
+}
+
 static TagInfo readTag(Rc522& r) {
   TagInfo t; t.ok = false; t.uid = uidStr(r.uid);
+  if (r.uid.sak == 0x08 || r.uid.sak == 0x18) return readSnapmaker(r);   // MIFARE Classic: Snapmaker factory spool
   if (!isNtag(r)) { t.err = "Not an NTAG tag"; return t; }
   // read only as far as the NDEF message goes (NTAG213 has just 144 bytes)
   uint8_t buf[256];
@@ -553,7 +631,7 @@ static void cfgToJson(JsonDocument& d, bool withSecrets) {
   df["brand"] = cfg.defBrand; df["color"] = hex6(cfg.defRgb); df["readReplaces"] = cfg.readReplace;
   JsonObject t = d["tags"].to<JsonObject>(); t["autoRead"] = cfg.autoRead; t["autoWeigh"] = cfg.autoWeigh; t["weight"] = cfg.wWeight;
   t["spool"] = cfg.wSpool; t["temps"] = cfg.wTemps; t["protect"] = cfg.protect; t["batch"] = cfg.batch;
-  JsonObject sc = d["scale"].to<JsonObject>(); sc["unit"] = cfg.unit; sc["cal"] = cfg.cal; sc["fullNet"] = cfg.fullNet;
+  JsonObject sc = d["scale"].to<JsonObject>(); sc["unit"] = cfg.unit; sc["cal"] = cfg.cal; sc["fullNet"] = cfg.fullNet; sc["autoZero"] = cfg.autoZero;
   JsonObject sm = d["spoolman"].to<JsonObject>(); sm["on"] = cfg.smOn; sm["url"] = cfg.smUrl;
   sm["autoSend"] = cfg.smAutoSend; sm["archivedNew"] = cfg.smArchivedNew; sm["tagField"] = cfg.smTagField;
   sm["lists"] = cfg.smLists; sm["tares"] = cfg.smTares; sm["location"] = cfg.smLocation;
@@ -583,7 +661,7 @@ static void cfgFromJson(JsonVariantConst d) {      // partial updates allowed: o
   getIf(df["readReplaces"], cfg.readReplace);
   JsonVariantConst t = d["tags"]; getIf(t["autoRead"], cfg.autoRead); getIf(t["autoWeigh"], cfg.autoWeigh); getIf(t["weight"], cfg.wWeight);
   getIf(t["spool"], cfg.wSpool); getIf(t["temps"], cfg.wTemps); getIf(t["protect"], cfg.protect); getIf(t["batch"], cfg.batch);
-  JsonVariantConst sc = d["scale"]; getIf(sc["unit"], cfg.unit); getIf(sc["cal"], cfg.cal); getIf(sc["fullNet"], cfg.fullNet);
+  JsonVariantConst sc = d["scale"]; getIf(sc["unit"], cfg.unit); getIf(sc["cal"], cfg.cal); getIf(sc["fullNet"], cfg.fullNet); getIf(sc["autoZero"], cfg.autoZero);
   JsonVariantConst sm = d["spoolman"]; getIf(sm["on"], cfg.smOn); getIf(sm["url"], cfg.smUrl);
   getIf(sm["autoSend"], cfg.smAutoSend); getIf(sm["archivedNew"], cfg.smArchivedNew); getIf(sm["tagField"], cfg.smTagField);
   getIf(sm["lists"], cfg.smLists); getIf(sm["tares"], cfg.smTares); getIf(sm["location"], cfg.smLocation);
@@ -764,7 +842,10 @@ static void readSpool(JsonDocument& d, SmResult& r) {
   r.mat = String((const char*)(d["filament"]["material"] | ""));
   r.brand = String((const char*)(d["filament"]["vendor"]["name"] | ""));
   r.col = String((const char*)(d["filament"]["color_hex"] | "")); r.col.replace("#", ""); r.col.toUpperCase();
-  r.tare = d["spool_weight"] | (d["filament"]["spool_weight"] | (d["filament"]["vendor"]["empty_spool_weight"] | 0.0f));
+  {                                                     // empty spool: the spool's own, else its filament's, else the vendor's
+    float a = d["spool_weight"] | 0.0f, b = d["filament"]["spool_weight"] | 0.0f, c = d["filament"]["vendor"]["empty_spool_weight"] | 0.0f;
+    r.tare = a > 0 ? a : b > 0 ? b : c > 0 ? c : 0.0f;
+  }
   r.remaining = d["remaining_weight"] | -1.0f;
   r.initial = d["initial_weight"] | (d["filament"]["weight"] | 0.0f);
   r.location = String((const char*)(d["location"] | ""));
@@ -1221,6 +1302,9 @@ The page then moves to the new address (on the Dial's screen, or http://NAME.loc
 <p><button onclick=saveLists()>Save lists</button></p></details>
 <details><summary>Scale calibration</summary><p class=note>1. Empty the cradle and press Zero. 2. Put a known weight on it, enter it, press Calibrate.</p>
 <div class=row><button onclick="act('zero')">Zero</button><input type=number id=known placeholder="known weight, g"><button onclick="act('cal&g='+known.value)">Calibrate</button></div></details>
+<details id=logd ontoggle="if(this.open)logPoll()"><summary>Live log</summary><p class=note>What SpoolDial is doing, newest at the bottom. Updates every 2 seconds while open.</p>
+<pre id=logp style="max-height:320px;overflow:auto;font-size:12px;background:#111;color:#ddd;padding:8px;border-radius:6px;white-space:pre-wrap"></pre>
+<button onclick="location='/api/log?dl=1'">Download log</button> <button onclick="$('logp').textContent='';logSeq=0;logPoll()">Reload</button></details>
 <details><summary>Updates &amp; maintenance</summary><p id=fw class=note></p>
 <button onclick="act('update')">Check for update now</button>
 <label>Install a firmware file (SpoolDial.bin)</label><input type=file id=fwf accept=.bin><button onclick=upFw()>Install</button><span id=fwp class=note></span>
@@ -1229,7 +1313,10 @@ The page then moves to the new address (on the Dial's screen, or http://NAME.loc
 <p><button onclick="if(confirm('Restart SpoolDial?'))act('restart')">Restart</button>
 <button onclick="if(confirm('Erase ALL settings, including Wi-Fi?'))act('factory')">Factory reset</button></p></details>
 <script>
-const $=id=>document.getElementById(id);let C={},S={};
+const $=id=>document.getElementById(id);let C={},S={};let logSeq=0,logT=0;
+async function logPoll(){clearTimeout(logT);if(!$('logd').open)return;try{const r=await fetch('/api/log?since='+logSeq);const t=await r.text();
+const q=+r.headers.get('X-Log-Seq');if(q<logSeq)$('logp').textContent='';logSeq=q||logSeq;if(t){const p=$('logp'),b=p.scrollTop+p.clientHeight>=p.scrollHeight-8;p.textContent+=t;if(b)p.scrollTop=p.scrollHeight}}catch(e){}
+logT=setTimeout(logPoll,2000)}
 const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimAfter","Dim after (seconds, 0 = never)","num"],
 ["screen.dimLevel","Dimmed brightness","range",0,255],["screen.offAfter","Screen off after (seconds, 0 = never)","num"],["screen.rot180","Rotate the screen 180°","bool"]]],
 ["Sound",[["sound.on","Sound","bool"],["sound.vol","Volume","range",0,255],["sound.dial","Dial clicks","bool"],["sound.touch","Touch sounds","bool"],["sound.tag","Tag sounds","bool"]]],
@@ -1238,7 +1325,7 @@ const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimA
 ["defaults.brand","Default brand","list","brands"],["defaults.color","Default colour","list","colors"],["defaults.readReplaces","Reading a tag replaces the selection (off = only shows it)","bool"]]],
 ["Tags",[["tags.autoRead","Read tags automatically when placed","bool"],["tags.autoWeigh","Auto-weigh: once a read tag's weight is steady, update the tag and Spoolman","bool"],["tags.weight","Write remaining weight","bool"],["tags.spool","Write Spoolman spool #","bool"],
 ["tags.temps","Write print temperatures","bool"],["tags.protect","Protect written tags (press WRITE twice to overwrite)","bool"],["tags.batch","Batch mode","bool"]]],
-["Scale",[["scale.unit","Units","sel",["grams","kg","% left"]],["scale.fullNet","Full spool net weight, g (for %)","num"]]],
+["Scale",[["scale.unit","Units","sel",["grams","kg","% left"]],["scale.fullNet","Full spool net weight, g (for %)","num"],["scale.autoZero","Auto-zero: quietly correct small drift when the cradle is empty","bool"]]],
 ["Spoolman",[["spoolman.on","Spoolman on","bool"],["spoolman.url","Address, e.g. http://192.168.0.50:7912","text"],["spoolman.autoSend","Send the weight on every tag write","bool"],
 ["spoolman.location","Location for new spools","text"],["spoolman.archivedNew","Create new spools as archived","bool"],["spoolman.tagField","Store each tag's ID on its spool","bool"],
 ["spoolman.mismatch","Flag weight differences above (g)","num"],["spoolman.archiveBelow","Archive automatically below (g, 0 = off)","num"],
@@ -1397,6 +1484,17 @@ static void webRestore() {
   cfgFromJson(d.as<JsonVariantConst>()); applyCfgChange();
   sendMsg("Settings restored");
 }
+static void webLog() {                    // live log: ?since=<seq> returns only newer lines; ?dl=1 downloads it
+  AUTH;
+  uint32_t since = web->hasArg("since") ? (uint32_t)web->arg("since").toInt() : 0;
+  String o; uint32_t first = logSeq - logCount;
+  for (int i = 0; i < logCount; i++) {
+    uint32_t seq = first + i + 1; if (seq <= since) continue;
+    o += logBuf[(logHead + LOG_N - logCount + i) % LOG_N]; o += '\n';
+  }
+  if (web->hasArg("dl")) { web->sendHeader("Content-Disposition", "attachment; filename=spooldial-log.txt"); web->send(200, "text/plain", o); return; }
+  web->sendHeader("X-Log-Seq", String(logSeq)); web->send(200, "text/plain", o);
+}
 static String fwMsg;
 static void webFwDone() { AUTH; bool ok = !Update.hasError(); sendMsg(ok ? "Installed - restarting" : "Install failed: " + fwMsg, !ok); if (ok) webRestart = true; }
 static void webFwUpload() {
@@ -1432,7 +1530,7 @@ static void webStart() {
   web->on("/api/cfg", HTTP_GET, webCfgGet); web->on("/api/cfg", HTTP_POST, webCfgPost);
   web->on("/api/state", HTTP_GET, webState); web->on("/api/do", HTTP_POST, webDo); web->on("/api/wifi", HTTP_POST, webWifi);
   web->on("/scan", HTTP_GET, webScan); web->on("/backup", HTTP_GET, webBackup); web->on("/restore", HTTP_POST, webRestore);
-  web->on("/fw", HTTP_POST, webFwDone, webFwUpload);
+  web->on("/fw", HTTP_POST, webFwDone, webFwUpload); web->on("/api/log", HTTP_GET, webLog);
   web->onNotFound([]() { web->sendHeader("Location", "/"); web->send(302, "text/plain", ""); });
   web->begin();
 }
@@ -1636,11 +1734,11 @@ static const Item G_ITEMS[G_COUNT][8] = {
   { {"Sound", K_TOGGLE}, {"Volume", K_NUM}, {"Dial clicks", K_TOGGLE}, {"Touch sounds", K_TOGGLE}, {"Tag sounds", K_TOGGLE} },
   { {"Auto-read tags", K_TOGGLE}, {"Reading replaces selection", K_TOGGLE}, {"Write weight", K_TOGGLE},
     {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE}, {"Auto-weigh", K_TOGGLE} },
-  { {"Units", K_CHOICE}, {"Zero scale", K_ACTION}, {"Full spool (g)", K_NUM}, {"Calibrate", K_INFO} },
+  { {"Units", K_CHOICE}, {"Zero scale", K_ACTION}, {"Full spool (g)", K_NUM}, {"Calibrate", K_INFO}, {"Auto-zero", K_TOGGLE} },
   { {"Auto update", K_TOGGLE}, {"Beta updates", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
   { {"Name", K_ACTION}, {"Lists, backup, security", K_INFO}, {"Restart", K_ACTION}, {"Factory reset", K_ACTION} },
 };
-static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 8, 4, 4, 4 };
+static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 8, 5, 4, 4 };
 static int curGroup = 0;
 static String hostName();
 
@@ -1671,7 +1769,7 @@ static String itemValue(int g, int i) {
       case 5: return onOff(cfg.protect); case 6: return onOff(cfg.batch); case 7: return onOff(cfg.autoWeigh); } break;
     case G_SCALE: switch (i) {
       case 0: return cfg.unit == 0 ? "grams" : cfg.unit == 1 ? "kg" : "% left";
-      case 1: return "tap to zero"; case 2: return String(cfg.fullNet); case 3: return "on the web page"; } break;
+      case 1: return "tap to zero"; case 2: return String(cfg.fullNet); case 3: return "on the web page"; case 4: return onOff(cfg.autoZero); } break;
     case G_UPDATES: switch (i) { case 0: return cfg.autoUpdate ? "Daily" : "Off"; case 1: return onOff(cfg.beta); case 2: return "tap to check"; case 3: return verLabel(); } break;
     case G_DEVICE: switch (i) { case 0: return cfg.name; case 1: return "on the web page"; case 2: return ""; case 3: return "erases all settings"; } break;
   }
@@ -2002,7 +2100,7 @@ static void writeNow() {
 }
 // ---- auto-weigh: a tag was read and the weight has settled -> weight onto that tag and to Spoolman.
 // Once per placement; the tag keeps its own material / colour / brand / temperatures.
-struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; };
+struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; bool force = false; int prev = -1; };
 static AutoWeigh aw;
 static int stableRef = INT_MIN; static uint32_t stableSince = 0;   // scale steady (within 2 g) since
 static bool writeTagData(Rc522& r, const TagInfo& t, int wg, int sid, String& err) {
@@ -2021,15 +2119,36 @@ static bool writeTagData(Rc522& r, const TagInfo& t, int wg, int sid, String& er
   if (!v.ok || v.weightG != wg) { err = "Verify failed"; return false; }
   return true;
 }
-static void autoWeighNow(ReaderState& p) {
+static float awTare() {                     // empty-spool weight for the tag on the reader
   const TagInfo& t = aw.t;
   int sid = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == aw.uid ? selSpool : -1);
   float tare = (t.brand.length() == 0 || t.brand.equalsIgnoreCase(selBrandName)) ? curTare() : tareForName(t.brand);
   if (tare <= 0 && sid >= 0 && sid == selSpool && smTare > 0) tare = smTare;
+  return tare;
+}
+// The cradle must hold at least this much before a weight counts: 20 g, and half the empty spool (capped
+// at 100 g) - so a spool resting half off the cradle isn't filed as nearly empty.
+static float awPadBar(float tare) { return max(20.0f, min(100.0f, 0.5f * tare)); }
+static void autoWeighNow(ReaderState& p);
+static void awForceGo() { ReaderState* p = presentReader(); if (p && p->uid == aw.uid) { aw.force = true; autoWeighNow(*p); } }
+static void autoWeighNow(ReaderState& p) {
+  const TagInfo& t = aw.t;
+  int sid = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == aw.uid ? selSpool : -1);
+  float tare = awTare();
+  bool force = aw.force; aw.force = false;
   String what;
-  if (cfg.wWeight && tare > 0 && grams > tare + 2) {
+  if (tare > 0 && grams > tare + 2) {
     int wg = (int)roundf(grams - tare);
-    if (t.weightG < 0 || abs(wg - t.weightG) >= 2) {      // only rewrite when the weight really changed
+    // filament only ever leaves a spool: clearly heavier than last time means a refill, a bag or another spool - ask
+    int prev = t.weightG >= 0 ? t.weightG : (sid >= 0 && sid == selSpool && smRemaining >= 0 ? (int)roundf(smRemaining) : -1);
+    if (!force && prev >= 0 && wg > prev + 5) {
+      logLine("Auto-weigh held: " + String(wg) + " g now, " + String(prev) + " g before");
+      askConfirm("Heavier than before", awForceGo, UI_HOME,
+                 "Was " + String(prev) + " g, now " + String(wg) + " g.|A refill, a bag or|another spool?|Save " + String(wg) + " g anyway?");
+      sndUi(1200, 120); return;
+    }
+    if (t.readOnly || !cfg.wWeight) what = String(wg) + " g";   // Snapmaker tags can't be rewritten
+    else if (t.weightG < 0 || abs(wg - t.weightG) >= 2) {      // only rewrite when the weight really changed
       if (p.r == &rfidExt) exPortA();
       String err;
       if (selectAgain(p) && writeTagData(*p.r, t, wg, t.smId >= 0 ? t.smId : (cfg.wSpool ? sid : -1), err)) what = String(wg) + " g: tag";
@@ -2047,6 +2166,8 @@ static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
   lastTagUid = uid; lastActivity = millis();
   if (t.ok && cfg.autoWeigh && scaleBus != SB_NONE && !batch) { aw.armed = true; aw.uid = uid; aw.t = t; aw.at = millis(); }
   if (!t.ok) { setStatus(t.err + "  (" + uid.substring(0, 8) + ")", 0xFFC040, 4000); flash(0xFFC040, 400); tagSnd(1200, 80); return; }
+  logLine("Tag " + uid + ": " + t.mat + " " + t.brand + " #" + t.col + (t.note.length() ? " (" + t.note + ")" : "") + (t.readOnly ? " [read-only]" : "")
+          + (t.weightG >= 0 ? " " + String(t.weightG) + " g" : "") + (t.smId >= 0 ? " spool #" + String(t.smId) : ""));
   String info = t.mat + " " + colorName(t.col.length() == 6 ? strtoul(t.col.c_str(), nullptr, 16) : selRgb) + (t.brand.length() ? " " + t.brand : "");
   if (cfg.readReplace || manual) {
     applyTag(t); dirty = true; lastChange = millis();
@@ -2126,6 +2247,7 @@ static void activateItem(int g, int i) {
     case G_SCALE:
       if (i == 0) { cfg.unit = (cfg.unit + 1) % 3; saveCfg(); }
       if (i == 1 && scaleBus != SB_NONE) { zeroScale(); setStatus("Scale zeroed", 0xFFFFFF, 1500); }
+      if (i == 4) { cfg.autoZero = !cfg.autoZero; saveCfg(); }
       break;
     case G_UPDATES:
       if (i == 0) { cfg.autoUpdate = !cfg.autoUpdate; saveCfg(); }
@@ -2479,7 +2601,9 @@ void setup() {
   auto cfg5 = M5.config();
   M5Dial.begin(cfg5, true, false);
   M5Dial.BtnA.setHoldThresh(1000);
+  Serial.begin(115200);
   prefs.begin("spooldial", false);
+  logLine("SpoolDial v" FW_VERSION " starting (reset reason " + String((int)esp_reset_reason()) + ")");
   loadCfg();
   loadSel();
   loadNet();
@@ -2597,7 +2721,13 @@ void loop() {
   if (aw.armed && ui == UI_HOME && !busy && !jobPending) {
     ReaderState* p = presentReader();
     if (!p || p->uid != aw.uid) aw.armed = false;                    // tag taken away before it settled
-    else if (scaleOk && grams > 20 && now - stableSince >= 3000 && now - aw.at >= 1500) { aw.armed = false; autoWeighNow(*p); }
+    else if (scaleOk && grams > awPadBar(awTare()) && now - stableSince >= 3000 && now - aw.at >= 1500) { aw.armed = false; autoWeighNow(*p); }
+  }
+  // auto-zero: an empty cradle (no tag) that has sat still for 10 s reading a few grams gets zeroed quietly
+  static uint32_t lastAutoZero = 0;
+  if (cfg.autoZero && scaleBus != SB_NONE && scaleOk && ui == UI_HOME && !busy && !presentReader()
+      && fabsf(grams) >= 0.5f && fabsf(grams) < 8.0f && stableRef != INT_MIN && now - stableSince >= 10000 && now - lastAutoZero >= 30000) {
+    lastAutoZero = now; logLine("Auto-zero (" + String(grams, 1) + " g drift)"); zeroScale(); needDraw = true;
   }
   if (ui == UI_SCAN && scanN < 0) {
     int k = WiFi.scanComplete();
@@ -2609,6 +2739,7 @@ void loop() {
     bool up = wifiUp();
     if (up != lastUp) {
       lastUp = up; needDraw = true;
+      logLine(up ? "Wi-Fi connected to " + WiFi.SSID() + ", " + WiFi.localIP().toString() : String("Wi-Fi lost"));
       if (up) { MDNS.end(); if (MDNS.begin(hostName().c_str())) MDNS.addService("http", "tcp", 80);
                 if (smOn) { smQueue(J_PING, -1, "", 0, true); if (cfg.smLists || cfg.smTares) pendingLists = true; } }
     }

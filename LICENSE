@@ -30,5 +30,7 @@ This summary is for convenience only; the license texts above are what apply.
 
 Third-party parts keep their own licenses: SpoolDial/ca_bundle.h contains public root
 certificates (Mozilla CA bundle, MPL 2.0), and the firmware is built with libraries such as the
-Arduino ESP32 core, M5Unified/M5Dial and ArduinoJson under their own licenses. The M5Stack product
+Arduino ESP32 core, M5Unified/M5Dial and ArduinoJson under their own licenses. The empty-spool
+weights in SpoolDial/brand_catalog.h come from SpoolmanDB (https://github.com/Donkie/SpoolmanDB),
+MIT License, Copyright (c) 2024 Donkie; its full license text is in that file. The M5Stack product
 names and the OpenSpool tag format belong to their respective owners.

@@ -83,6 +83,7 @@ SpoolDial is free to build and use for yourself, but not to sell.
 - **3D models, images and docs:** [CC BY-NC-SA 4.0](LICENSES/CC-BY-NC-SA-4.0.txt)
 
 Selling the firmware, printed parts, kits or assembled stations needs written permission. See
-[`LICENSE`](LICENSE) for the details and third-party notices.
+[`LICENSE`](LICENSE) for the details and third-party notices. The built-in empty-spool weights come from
+[SpoolmanDB](https://github.com/Donkie/SpoolmanDB) (MIT License).
 
 Copyright (c) 2026 Aaron Zandman
