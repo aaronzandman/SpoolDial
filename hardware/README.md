@@ -28,6 +28,7 @@ All parts are exported in their print orientation.
   - 4 from below into the included M3 nuts: M3x8 (M3x10 / M3x12 with the 2 / 4 mm scale spacer).
   - 1 from the top through the cradle: M3x8 (M3x10 / M3x12 with the 3 / 5 mm cradle spacer).
 - **Housing cover:** 4 x M3x8 or M3x10 button head, into the star-spline holes in the bosses.
+- **No-skid bumpers (optional):** 4 stick-on bumpers, 15 mm across, in the recesses: 2 at the back of the base, 2 on the housing cover. The base's recesses print with built-in break-away supports: pick them out after printing. Use the bumpers or the TPU mat, not both.
 - **NFC tags:** NTAG215/216 stickers. Use anti-metal tags only on metal spools.
 
 ## Clearances (no spacers)
