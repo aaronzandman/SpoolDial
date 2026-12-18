@@ -1,8 +1,20 @@
 # SpoolDial
 
-Firmware for an M5Stack Dial (K130 v1.1) filament spool station: reads and writes OpenSpool NFC tags
-(the format multiACE / ACE 2 Pro reads), weighs spools on an M5 Mini Scales unit, and links spools
-to Spoolman over Wi-Fi.
+![SpoolDial in a 3D print shop](docs/images/spooldial-print-shop.jpg)
+<sub>Demo image (AI-generated from the v20 model).</sub>
+
+A filament spool station for your 3D printers. Set a spool on the cradle: SpoolDial reads its NFC tag,
+weighs what is left (net of the empty spool), writes the weight back to the tag and sends it to
+Spoolman, all from one round dial. Tags use the OpenSpool format that multiACE and the ACE 2 Pro read.
+
+## Join the beta
+
+SpoolDial is in open beta and we'd love more testers. The firmware is ready and updates itself over
+Wi-Fi, and the printable station (v20) is ready to download. You buy your own parts: an M5Stack Dial,
+an M5 Mini Scales unit, an RFID 2 unit, a few M3 screws and some NTAG215 stickers (full list in
+[`hardware/`](hardware/README.md)). Print the station in PETG with **supports off**, since the
+supports are built into the models, flash the firmware, and tell us how it goes in
+[Issues](../../issues).
 
 ## Install
 - **First time / USB:** flash `SpoolDial-merged.bin` from the latest release at offset 0x0
@@ -10,7 +22,8 @@ to Spoolman over Wi-Fi.
 - **After that:** the Dial updates itself from this repo's releases.
 
 ## Printed station
-STL files for the station (v14), assembly notes and screw sizes: [`hardware/`](hardware/README.md).
+Station v20 (tear-away supports built in - print with supports off), full materials list, screws and
+assembly notes: [`hardware/`](hardware/README.md).
 
 ## Versions and channels
 - **1.x** (now): beta, published as GitHub **pre-releases** from 1.9.0. Later betas are tagged like
