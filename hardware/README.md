@@ -15,25 +15,27 @@ All parts are already in their print orientation: import them and print as they 
 
 ## Bill of materials
 
+Prices are Mouser US list prices for one unit (December 2026). They change, and import tariffs may apply.
+
 ### Electronics (buy these)
-| Qty | Part | Notes |
-|---|---|---|
-| 1 | M5Stack **Dial v1.1** (K130-V11) | The round screen and wheel |
-| 1 | M5Stack **Unit Mini Scales** (U177) | 5 kg load cell. Comes with 4 M3 nuts and a Grove cable |
-| 1 | M5Stack **Unit RFID 2** (U031-B) | Reads and writes the spool tags |
-| 1 | Grove cable, 20 cm | For the RFID 2 unit if its own cable is too short |
-| 1 | USB-C cable + 5 V USB power supply (1 A or more) | Powers the Dial |
-| 10+ | NFC tags, **NTAG215 or NTAG216**, 25-30 mm round stickers | One per spool. Anti-metal tags only for metal spools |
+| Qty | Part | Mfr part # | Mouser # | Price | Notes |
+|---|---|---|---|---|---|
+| 1 | M5Stack **Dial v1.1** | K130-V11 | [170-K130-V11](https://www.mouser.com/ProductDetail/M5Stack/K130-V11) | $34.90 | The round screen and wheel |
+| 1 | M5Stack **Unit Mini Scales** | U177 | [170-U177](https://www.mouser.com/ProductDetail/M5Stack/U177) | $6.95 | 5 kg load cell. Comes with 4 M3 nuts and a 20 cm Grove cable |
+| 1 | M5Stack **Unit RFID 2** | U031-B | [170-U031-B](https://www.mouser.com/ProductDetail/M5Stack/U031-B) | $4.95 | Reads and writes the spool tags. Comes with a 20 cm Grove cable |
+| | **Electronics total** | | | **$46.80** | |
+| 1 | USB-C cable + 5 V USB power supply (1 A or more) | | [search](https://www.mouser.com/c/?q=USB%20C%20cable) | | Any you already have will do |
+| 10+ | NFC tags, **NTAG215 or NTAG216**, 25-30 mm round stickers | | [search](https://www.mouser.com/c/?q=NTAG215) | | One per spool. Often cheaper in packs of 50-100 elsewhere. Anti-metal tags only for metal spools |
 
 ### Screws (M3)
-| Qty | Screw | Where |
-|---|---|---|
-| 4 | M3 x 8 socket head | Load cell to the tray, from below, into the included nuts |
-| 1 | M3 x 8 socket head | Cradle to the load cell's centre standoff, from the top |
-| 4 | M3 x 8 or M3 x 10 button head | Housing cover |
+| Qty | Screw | Where | Mouser |
+|---|---|---|---|
+| 5 | M3 x 8 socket head cap screw | 4 from below: load cell to the tray, into the included nuts. 1 from the top: cradle to the load cell's centre standoff | [search](https://www.mouser.com/c/?q=M3%20x%208%20socket%20head%20cap%20screw) |
+| 4 | M3 x 8 or M3 x 10 button head screw | Housing cover | [search](https://www.mouser.com/c/?q=M3%20button%20head%20screw) |
 
 With the optional spacers: scale spacer 2 / 4 mm needs M3 x 10 / M3 x 12 for the 4 load-cell screws;
-cradle spacer 3 / 5 mm needs M3 x 10 / M3 x 12 for the cradle screw.
+cradle spacer 3 / 5 mm needs M3 x 10 / M3 x 12 for the cradle screw. A small assortment box of M3
+socket and button head screws covers all of these.
 
 ### Filament
 | Material | Parts | About |
