@@ -27,7 +27,7 @@
 #define DEFAULT_WIFI_PASS ""
 #endif
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.0.1"
 #define UPDATE_REPO "aaronzandman/SpoolDial"
 
 static M5Canvas cv(&M5Dial.Display);
@@ -62,30 +62,33 @@ static long long verKey(String v) {               // "v2.0.0" > "v2.0.0-beta.4" 
   if (dash >= 0) { String t = v.substring(dash + 1); int k = t.length(); while (k > 0 && isDigit(t[k - 1])) k--; pre = t.substring(k).toInt(); if (pre > 998) pre = 998; }
   return ((a * 1000LL + b) * 1000LL + c) * 1000LL + pre;
 }
-static bool ghGet(const String& path, String& body, String& err) {
-  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN);
-  HTTPClient h; h.setTimeout(8000); h.setUserAgent("SpoolDial/" FW_VERSION); h.useHTTP10(true);
+// Ask the GitHub API and parse the reply as it streams in, keeping only the fields in `filter`:
+// the release list is ~40 KB, too big to hold in memory next to the screen buffer.
+static bool ghJson(const String& path, JsonDocument& filter, JsonDocument& d, String& err) {
+  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(15);
+  HTTPClient h; h.setTimeout(15000); h.setUserAgent("SpoolDial/" FW_VERSION);
+  h.useHTTP10(true);                               // plain body, no chunk markers in the stream
   if (!h.begin(cl, String("https://api.github.com/repos/" UPDATE_REPO) + path)) { err = "Update check failed"; return false; }
   int code = h.GET();
   if (code != 200) { err = code == 404 ? "Nothing published yet" : "Update check error " + String(code); h.end(); return false; }
-  body = h.getString(); h.end(); return true;
+  DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(filter));
+  h.end();
+  if (e) { err = String("Update info unreadable (") + e.c_str() + ")"; return false; }
+  return true;
 }
 // beta: newest pre-release; release: GitHub's latest (never a pre-release)
 static bool checkChannel(bool beta, String& tag, String& url, String& err) {
-  String body; tag = ""; url = "";
+  tag = ""; url = "";
   if (!beta) {
-    if (!ghGet("/releases/latest", body, err)) return false;
     JsonDocument f; f["tag_name"] = true; f["assets"][0]["name"] = true; f["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; if (deserializeJson(d, body, DeserializationOption::Filter(f))) { err = "Update info unreadable"; return false; }
+    JsonDocument d; if (!ghJson("/releases/latest", f, d, err)) return false;
     tag = String((const char*)(d["tag_name"] | ""));
     for (JsonObject a : d["assets"].as<JsonArray>())
       if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") url = String((const char*)(a["browser_download_url"] | ""));
   } else {
-    if (!ghGet("/releases?per_page=8", body, err)) return false;
     JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
     f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f)); body = String();
-    if (e) { err = "Update info unreadable"; return false; }
+    JsonDocument d; if (!ghJson("/releases?per_page=8", f, d, err)) return false;
     long long best = -1;
     for (JsonObject rel : d.as<JsonArray>()) {
       if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;
@@ -436,7 +439,7 @@ static void handleConfirm(bool click, bool tap) {
   if (!confirmBetaOn) { cfg.beta = false; saveCfg(); mode = M_SET; showMsg("Beta updates off"); return; }
   cfg.beta = true; saveCfg();
   String err;
-  if (!updateFrom(true, true, true, err)) { mode = M_SET; showMsg(err + " - will retry daily"); }
+  if (!updateFrom(true, true, true, err)) { mode = M_SET; showMsg(err + " - retries daily"); msgUntil = millis() + 12000; }
 }
 
 // ------------------------------------------------------------------ main
@@ -509,7 +512,8 @@ void loop() {
   }
   if (msgUntil > now) {
     cv.setTextDatum(middle_center); cv.setFont(&fonts::Font2);
-    cv.fillRoundRect(20, 214, 200, 20, 8, 0x2945); cv.setTextColor(TFT_WHITE); cv.drawString(msg.substring(0, 32), 120, 224);
+    cv.fillRoundRect(22, 196, 196, 36, 8, 0x2945); cv.setTextColor(TFT_WHITE);
+    cv.drawString(msg.substring(0, 30), 120, 206); if (msg.length() > 30) cv.drawString(msg.substring(30, 60), 120, 222);
   }
   // vertical-hold roll now and then (test card only)
   static uint32_t rollAt = now + 20000;

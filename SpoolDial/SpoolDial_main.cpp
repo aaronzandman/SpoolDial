@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.1"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.2"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -790,34 +790,34 @@ static String bareVer(String v) { v.trim(); if (v.startsWith("v") || v.startsWit
 static bool isBetaVer(const String& v) { String b = bareVer(v); return b.toInt() < 2 || b.indexOf('-') >= 0; }
 static String verLabel() { return String("v" FW_VERSION) + (isBetaVer(FW_VERSION) ? " beta" : ""); }
 
-static bool ghGet(const String& path, String& body, SmResult& r) {
-  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN);
-  HTTPClient h; h.setTimeout(8000); h.setUserAgent("SpoolDial/" FW_VERSION);
+// Ask the GitHub API and parse the reply as it streams in, keeping only the fields in `filter`
+// (the release list is ~40 KB: too big to hold as one string next to the screen buffer).
+static bool ghJson(const String& path, JsonDocument& filter, JsonDocument& d, SmResult& r) {
+  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(15);
+  HTTPClient h; h.setTimeout(15000); h.setUserAgent("SpoolDial/" FW_VERSION);
   h.useHTTP10(true);                      // no chunked replies (GitHub sends them to HTTP/1.1 clients)
   if (!h.begin(cl, "https://api.github.com/repos/" UPDATE_REPO + path)) { r.err = "Update check failed"; return false; }
   int code = h.GET();
   if (code != 200) { r.err = code == 404 ? "No release published yet" : "Update check error " + String(code); h.end(); return false; }
-  body = h.getString(); h.end(); return true;
+  DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(filter));
+  h.end();
+  if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return false; }
+  return true;
 }
 static void checkUpdate(SmResult& r, bool beta) {
-  String body;
   if (!beta) {                                     // release channel: GitHub's "latest" never returns a pre-release
-    if (!ghGet("/releases/latest", body, r)) { if (r.err.startsWith("No release")) r.err = "No release candidate yet"; return; }
     JsonDocument f; f["tag_name"] = true; f["assets"][0]["name"] = true; f["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
-    if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
+    JsonDocument d;
+    if (!ghJson("/releases/latest", f, d, r)) { if (r.err.startsWith("No release")) r.err = "No release candidate yet"; return; }
     r.newVer = String((const char*)(d["tag_name"] | ""));
     for (JsonObject a : d["assets"].as<JsonArray>())
       if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
     // the early 1.x builds were published as normal releases; they are betas, never a release candidate
     if (isBetaVer(r.newVer)) { r.newVer = ""; r.binUrl = ""; r.err = "No release candidate yet"; return; }
   } else {                                         // beta channel: newest of the recent pre-releases
-    if (!ghGet("/releases?per_page=8", body, r)) return;
     JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
     f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(f));
-    body = String();
-    if (e) { r.err = String("Update info unreadable (") + e.c_str() + ")"; return; }
+    JsonDocument d; if (!ghJson("/releases?per_page=8", f, d, r)) return;
     long long best = -1;
     for (JsonObject rel : d.as<JsonArray>()) {
       if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;
