@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.4"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.5"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -836,20 +836,24 @@ static void checkUpdate(SmResult& r, bool beta) {
       if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
     // the early 1.x builds were published as normal releases; they are betas, never a release candidate
     if (isBetaVer(r.newVer)) { r.newVer = ""; r.binUrl = ""; r.err = "No release candidate yet"; return; }
-  } else {                                         // beta channel: newest of the recent pre-releases
-    JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
-    f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; if (!ghJson("/releases?per_page=4", f, d, r)) return;
-    long long best = -1;
-    for (JsonObject rel : d.as<JsonArray>()) {
-      if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;
-      String tag = String((const char*)(rel["tag_name"] | "")), url;
-      for (JsonObject a : rel["assets"].as<JsonArray>())
-        if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") url = String((const char*)(a["browser_download_url"] | ""));
-      if (!tag.length() || !url.length()) continue;
-      long long k = verKey(tag); if (k > best) { best = k; r.newVer = tag; r.binUrl = url; }
+  } else {                                         // beta channel: newest beta tag, then that release
+    // GitHub lists the 2.x releases first, so the release list can hide the betas; the tag list is
+    // small (name + commit per tag) and holds every version.
+    JsonDocument f; f[0]["name"] = true;
+    JsonDocument d; if (!ghJson("/tags?per_page=100", f, d, r)) return;
+    long long best = -1; String tag;
+    for (JsonObject t : d.as<JsonArray>()) {
+      String n = String((const char*)(t["name"] | ""));
+      if (!n.length() || !isBetaVer(n)) continue;
+      long long k = verKey(n); if (k > best) { best = k; tag = n; }
     }
     if (best < 0) { r.err = "No beta published yet"; return; }
+    JsonDocument f2; f2["tag_name"] = true; f2["assets"][0]["name"] = true; f2["assets"][0]["browser_download_url"] = true;
+    JsonDocument d2; if (!ghJson("/releases/tags/" + tag, f2, d2, r)) return;
+    r.newVer = String((const char*)(d2["tag_name"] | ""));
+    for (JsonObject a : d2["assets"].as<JsonArray>())
+      if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
+    if (!r.binUrl.length()) { r.err = "Beta " + tag + " has no SpoolDial.bin"; return; }
   }
   r.ok = r.newVer.length() > 0;
   if (!r.ok) r.err = "Update info unreadable";

@@ -107,19 +107,21 @@ static bool checkChannel(bool beta, String& tag, String& url, String& err) {
     tag = String((const char*)(d["tag_name"] | ""));
     for (JsonObject a : d["assets"].as<JsonArray>())
       if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") url = String((const char*)(a["browser_download_url"] | ""));
-  } else {
-    JsonDocument f; f[0]["tag_name"] = true; f[0]["draft"] = true; f[0]["prerelease"] = true;
-    f[0]["assets"][0]["name"] = true; f[0]["assets"][0]["browser_download_url"] = true;
-    JsonDocument d; if (!ghJson("/releases?per_page=4", f, d, err)) return false;
-    long long best = -1;
-    for (JsonObject rel : d.as<JsonArray>()) {
-      if ((rel["draft"] | false) || !(rel["prerelease"] | false)) continue;
-      String t = String((const char*)(rel["tag_name"] | "")), u;
-      for (JsonObject a : rel["assets"].as<JsonArray>())
-        if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") u = String((const char*)(a["browser_download_url"] | ""));
-      if (t.length() && u.length() && verKey(t) > best) { best = verKey(t); tag = t; url = u; }
+  } else {                                         // newest beta tag (1.x or x.y.z-...), then that release
+    JsonDocument f; f[0]["name"] = true;
+    JsonDocument d; if (!ghJson("/tags?per_page=100", f, d, err)) return false;
+    long long best = -1; String t;
+    for (JsonObject o : d.as<JsonArray>()) {
+      String n = String((const char*)(o["name"] | "")), b = n; if (b.startsWith("v")) b.remove(0, 1);
+      if (!n.length() || !(b.toInt() < 2 || b.indexOf('-') >= 0)) continue;
+      if (verKey(n) > best) { best = verKey(n); t = n; }
     }
     if (best < 0) { err = "No beta published yet"; return false; }
+    JsonDocument f2; f2["tag_name"] = true; f2["assets"][0]["name"] = true; f2["assets"][0]["browser_download_url"] = true;
+    JsonDocument d2; if (!ghJson("/releases/tags/" + t, f2, d2, err)) return false;
+    tag = String((const char*)(d2["tag_name"] | ""));
+    for (JsonObject a : d2["assets"].as<JsonArray>())
+      if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") url = String((const char*)(a["browser_download_url"] | ""));
   }
   if (!tag.length() || !url.length()) { err = "Release has no SpoolDial.bin"; return false; }
   return true;
