@@ -15,13 +15,13 @@ plus a few M3 screws and NTAG215 stickers:
 
 | Part | Mouser | Price |
 |---|---|---|
-| M5Stack Dial v1.1 (K130-V11) | [170-K130-V11](https://www.mouser.com/ProductDetail/M5Stack/K130-V11) | $34.90 |
-| M5Stack Unit Mini Scales (U177) | [170-U177](https://www.mouser.com/ProductDetail/M5Stack/U177) | $6.95 |
-| M5Stack Unit RFID 2 (U031-B) | [170-U031-B](https://www.mouser.com/ProductDetail/M5Stack/U031-B) | $4.95 |
+| M5Stack Dial v1.1 (K130-V11) | [170-K130-V11](https://www.mouser.com/en/ProductDetail/M5Stack/K130-V11?qs=jcD%2FCkGBYeO0Rf%252BE5csZdg%3D%3D) | $34.90 |
+| M5Stack Unit Mini Scales (U177) | [170-U177](https://www.mouser.com/en/ProductDetail/M5Stack/U177?qs=dbcCsuKDzFWAbC7bjglIyw%3D%3D) | $6.95 |
+| M5Stack Unit RFID 2 (U031-B) | [170-U031-B](https://www.mouser.com/en/ProductDetail/M5Stack/U031-B?qs=TCDPyi3sCW2JMjVBGkA7DA%3D%3D) | $4.95 |
 
 Full bill of materials, screws and filament: [`hardware/`](hardware/README.md). Print the station in PETG with **supports off**, since the
 supports are built into the models, flash the firmware, and tell us how it goes in
-[Issues](../../issues).
+[Issues](https://github.com/aaronzandman/SpoolDial/issues).
 
 ## User guide
 [SpoolDial User Guide (PDF)](docs/SpoolDial-User-Guide.pdf): building the station, wiring, first start and every
