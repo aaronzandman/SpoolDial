@@ -20,13 +20,8 @@
 #include <NetworkClientSecure.h>
 #include <Update.h>
 #include "ca_bundle.h"
-#if __has_include("secrets.h")
-#include "secrets.h"
-#endif
-#ifndef DEFAULT_WIFI_SSID
-#define DEFAULT_WIFI_SSID ""
+#define DEFAULT_WIFI_SSID ""                 // no built-in network: set it with Phone setup
 #define DEFAULT_WIFI_PASS ""
-#endif
 
 #define FW_VERSION "2.0.3"
 #define UPDATE_REPO "aaronzandman/SpoolDial"

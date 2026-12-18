@@ -35,13 +35,8 @@
 #include <Update.h>
 #include <vector>
 #include "ca_bundle.h"
-#if __has_include("secrets.h")
-#include "secrets.h"                         // DEFAULT_WIFI_SSID / DEFAULT_WIFI_PASS (not in the repo)
-#endif
-#ifndef DEFAULT_WIFI_SSID
-#define DEFAULT_WIFI_SSID ""
+#define DEFAULT_WIFI_SSID ""                 // no built-in network: set it with Phone setup
 #define DEFAULT_WIFI_PASS ""
-#endif
 #include "Rc522.h"
 
 #define FW_VERSION "1.9.10"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
@@ -662,7 +657,7 @@ static String apName;
 static WebServer* web = nullptr;
 static bool   smReachable = false;
 
-static const char* DEF_SSID = DEFAULT_WIFI_SSID;      // default network, from secrets.h (kept out of the repo)
+static const char* DEF_SSID = DEFAULT_WIFI_SSID;      // none built in
 static const char* DEF_PASS = DEFAULT_WIFI_PASS;
 static bool usingDefaultWifi = false;
 static void loadNet() {

@@ -60,11 +60,6 @@ assembly notes: [`hardware/`](hardware/README.md).
    pre-release for betas and as the latest release otherwise.
    (`ca_bundle.h` lives in `SpoolDial/`; the workflow copies it into `StandBy/` for the build.)
 
-## Default Wi-Fi
-Copy `SpoolDial/secrets.example.h` to `SpoolDial/secrets.h` (git-ignored) for a local build with a
-default network. Release builds have none; the network is saved on the Dial once set, and kept
-across updates.
-
 ## Settings survive updates
 Settings live in the Dial's NVS area, which over-the-air updates (and installing `SpoolDial.bin`
 from the web page) never touch. Flashing `SpoolDial-merged.bin` over USB rewrites the whole flash
