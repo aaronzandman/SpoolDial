@@ -20,7 +20,7 @@ All parts are exported in their print orientation.
 | `v14_tpu_mat` | Non-slip mat the base clips into | Print in TPU |
 | `v14_scale_spacer_2mm` / `_4mm` | Optional, under the load cell | |
 | `v14_cradle_spacer_3mm` / `_5mm` | Optional, between the load cell and the cradle | |
-| `v14_dial_ring_46x44.7x2` | Thin ring (46 OD x 44.7 ID x 2 mm) | Stops the Dial's wheel squeaking on the rubber washer |
+| `v14_dial_ring_flanged` | Ring, 44.7 ID: 46 OD x 2 mm + 50 OD flange x 2 mm (4 mm total) | Stops the Dial's wheel squeaking on the rubber washer |
 | `v14_cradle_solid_zone_modifier` | Slicer modifier | 100% infill around the load cell in the cradle |
 
 ## Hardware
