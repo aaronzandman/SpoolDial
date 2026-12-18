@@ -44,7 +44,7 @@
 #endif
 #include "Rc522.h"
 
-#define FW_VERSION "1.9.5"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.6"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -790,70 +790,87 @@ static String bareVer(String v) { v.trim(); if (v.startsWith("v") || v.startsWit
 static bool isBetaVer(const String& v) { String b = bareVer(v); return b.toInt() < 2 || b.indexOf('-') >= 0; }
 static String verLabel() { return String("v" FW_VERSION) + (isBetaVer(FW_VERSION) ? " beta" : ""); }
 
-// Read the whole reply body ourselves: chunked reads with our own timeout, length checked.
-static bool readBody(HTTPClient& h, String& out, String& err) {
-  int len = h.getSize();                           // -1 when the server does not say
-  if (len > 60000) { err = "reply too big (" + String(len) + ")"; return false; }
+// Ask the GitHub API and scan the reply as it streams in, keeping only the string values of the
+// keys asked for. Nothing big is held in memory (the replies are 5-50 KB; the Dial may not have
+// that much free in one piece while the screen and TLS are up).
+struct GhVal { int key; String val; };
+static bool ghScan(const String& path, const char* const* keys, int nkeys, std::vector<GhVal>& out, String& err) {
+  out.clear();
+  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(15);
+  HTTPClient h; h.setTimeout(15000); h.setUserAgent("SpoolDial/" FW_VERSION);
+  h.useHTTP10(true);                               // plain body, no chunk markers in the stream
+  if (!h.begin(cl, String("https://api.github.com/repos/" UPDATE_REPO) + path)) { err = "Update check failed"; return false; }
+  int code = h.GET();
+  if (code != 200) { err = code == 404 ? "Nothing published yet" : "Update check error " + String(code); h.end(); return false; }
+  String pat[6]; for (int k = 0; k < nkeys && k < 6; k++) pat[k] = String("\"") + keys[k] + "\":\"";
   NetworkClient* st = h.getStreamPtr();
-  out = String();
-  if (!out.reserve(len > 0 ? len + 1 : 24000)) { err = "no memory for reply (" + String(len) + ")"; return false; }
-  char buf[512]; int got = 0; uint32_t last = millis();
+  int len = h.getSize(), got = 0, cap = -1; uint32_t last = millis();
+  char win[48]; int wn = 0; String cur; char buf[256];
   while (len < 0 || got < len) {
     int av = st->available();
-    if (av > 0) {
-      int n = st->readBytes(buf, min(av, (int)sizeof buf));
-      if (n > 0) { out.concat(buf, n); got += n; last = millis(); }
-    } else {
+    if (av <= 0) {
       if (!st->connected()) break;
-      if (millis() - last > 15000) { err = "reply stopped at " + String(got) + "/" + String(len); return false; }
-      delay(2);
+      if (millis() - last > 15000) { err = "reply stopped at " + String(got); h.end(); return false; }
+      delay(2); continue;
+    }
+    int n = st->readBytes(buf, min(av, (int)sizeof buf)); if (n <= 0) continue;
+    got += n; last = millis();
+    for (int i = 0; i < n; i++) {
+      char c = buf[i];
+      if (cap >= 0) {                              // inside a wanted value
+        if (c == '"') { out.push_back({ cap, cur }); cur = ""; cap = -1; wn = 0; }
+        else if (cur.length() < 300) cur += c;
+        continue;
+      }
+      if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;   // JSON whitespace
+      if (wn == (int)sizeof win) { memmove(win, win + 1, sizeof win - 1); wn--; }
+      win[wn++] = c;
+      for (int k = 0; k < nkeys && k < 6; k++) {
+        int pl = pat[k].length();
+        if (wn >= pl && memcmp(win + wn - pl, pat[k].c_str(), pl) == 0) { cap = k; cur = ""; break; }
+      }
     }
   }
+  h.end();
   if (len > 0 && got < len) { err = "reply cut at " + String(got) + "/" + String(len); return false; }
   return true;
 }
-// Ask the GitHub API, read the reply, keep only the fields in `filter`.
-static bool ghJson(const String& path, JsonDocument& filter, JsonDocument& d, SmResult& r) {
-  NetworkClientSecure cl; cl.setCACertBundle(CA_BUNDLE, CA_BUNDLE_LEN); cl.setTimeout(15);
-  HTTPClient h; h.setTimeout(15000); h.setUserAgent("SpoolDial/" FW_VERSION);
-  h.useHTTP10(true);                      // no chunked replies (GitHub sends them to HTTP/1.1 clients)
-  if (!h.begin(cl, "https://api.github.com/repos/" UPDATE_REPO + path)) { r.err = "Update check failed"; return false; }
-  int code = h.GET();
-  if (code != 200) { r.err = code == 404 ? "No release published yet" : "Update check error " + String(code); h.end(); return false; }
-  String body; bool ok = readBody(h, body, r.err); h.end();
-  if (!ok) return false;
-  DeserializationError e = deserializeJson(d, body, DeserializationOption::Filter(filter));
-  if (e) { r.err = String("Update info unreadable (") + e.c_str() + ", " + String(body.length()) + " B)"; return false; }
+// One release: its tag and the SpoolDial.bin download link.
+static bool ghRelease(const String& path, String& tag, String& url, String& err) {
+  static const char* const K[] = { "tag_name", "browser_download_url" };
+  std::vector<GhVal> v; if (!ghScan(path, K, 2, v, err)) return false;
+  tag = ""; url = "";
+  for (auto& x : v) {
+    if (x.key == 0 && !tag.length()) tag = x.val;
+    if (x.key == 1 && x.val.endsWith("/SpoolDial.bin")) url = x.val;
+  }
+  if (!tag.length()) { err = "Update info unreadable"; return false; }
+  if (!url.length()) { err = tag + " has no SpoolDial.bin"; return false; }
   return true;
+}
+// Newest beta from the tag list (GitHub lists 2.x releases first, which can hide the betas).
+static bool ghNewestBeta(String& tag, String& url, String& err) {
+  static const char* const K[] = { "name" };
+  std::vector<GhVal> v; if (!ghScan("/tags?per_page=100", K, 1, v, err)) return false;
+  long long best = -1; String t;
+  for (auto& x : v) {
+    String b = x.val; if (b.startsWith("v")) b.remove(0, 1);
+    if (!b.length() || !(b.toInt() < 2 || b.indexOf('-') >= 0)) continue;
+    if (verKey(x.val) > best) { best = verKey(x.val); t = x.val; }
+  }
+  if (best < 0) { err = "No beta published yet"; return false; }
+  return ghRelease("/releases/tags/" + t, tag, url, err);
 }
 static void checkUpdate(SmResult& r, bool beta) {
   if (!beta) {                                     // release channel: GitHub's "latest" never returns a pre-release
-    JsonDocument f; f["tag_name"] = true; f["assets"][0]["name"] = true; f["assets"][0]["browser_download_url"] = true;
-    JsonDocument d;
-    if (!ghJson("/releases/latest", f, d, r)) { if (r.err.startsWith("No release")) r.err = "No release candidate yet"; return; }
-    r.newVer = String((const char*)(d["tag_name"] | ""));
-    for (JsonObject a : d["assets"].as<JsonArray>())
-      if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
+    if (!ghRelease("/releases/latest", r.newVer, r.binUrl, r.err)) {
+      if (r.err.startsWith("Nothing published")) r.err = "No release candidate yet";
+      r.newVer = ""; return;
+    }
     // the early 1.x builds were published as normal releases; they are betas, never a release candidate
     if (isBetaVer(r.newVer)) { r.newVer = ""; r.binUrl = ""; r.err = "No release candidate yet"; return; }
-  } else {                                         // beta channel: newest beta tag, then that release
-    // GitHub lists the 2.x releases first, so the release list can hide the betas; the tag list is
-    // small (name + commit per tag) and holds every version.
-    JsonDocument f; f[0]["name"] = true;
-    JsonDocument d; if (!ghJson("/tags?per_page=100", f, d, r)) return;
-    long long best = -1; String tag;
-    for (JsonObject t : d.as<JsonArray>()) {
-      String n = String((const char*)(t["name"] | ""));
-      if (!n.length() || !isBetaVer(n)) continue;
-      long long k = verKey(n); if (k > best) { best = k; tag = n; }
-    }
-    if (best < 0) { r.err = "No beta published yet"; return; }
-    JsonDocument f2; f2["tag_name"] = true; f2["assets"][0]["name"] = true; f2["assets"][0]["browser_download_url"] = true;
-    JsonDocument d2; if (!ghJson("/releases/tags/" + tag, f2, d2, r)) return;
-    r.newVer = String((const char*)(d2["tag_name"] | ""));
-    for (JsonObject a : d2["assets"].as<JsonArray>())
-      if (String((const char*)(a["name"] | "")) == "SpoolDial.bin") r.binUrl = String((const char*)(a["browser_download_url"] | ""));
-    if (!r.binUrl.length()) { r.err = "Beta " + tag + " has no SpoolDial.bin"; return; }
+  } else {
+    if (!ghNewestBeta(r.newVer, r.binUrl, r.err)) { r.newVer = ""; return; }
   }
   r.ok = r.newVer.length() > 0;
   if (!r.ok) r.err = "Update info unreadable";
