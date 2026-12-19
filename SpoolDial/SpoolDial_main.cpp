@@ -41,7 +41,7 @@
 #include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
 #include <mbedtls/md.h>                      // HMAC-SHA256 for Snapmaker tag keys
 
-#define FW_VERSION "1.9.13"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.14"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -566,6 +566,8 @@ static void applyTag(const TagInfo& t) {
 
 // the last three different spools read (newest first) - NEW offers them as a starting point
 static TagInfo recentTags[3]; static int nRecent = 0;
+// reusing a tag: the spool it belonged to (archived when the new spool is made, unless it already is)
+static int reuseOld = -1; static bool reuseOldArchived = false;
 static void rememberTag(const TagInfo& t) {
   if (!t.ok) return;
   int at = nRecent;                                     // already in the list? move it to the front
@@ -630,6 +632,11 @@ static void pollReader(ReaderState& s) {
 static ReaderState* presentReader() {
   for (auto& s : rd) if (s.enabled && s.present) return &s;
   return nullptr;
+}
+static int reuseTagIdx() {                  // the tag on the reader, if it holds a spool's details (-1 = none)
+  ReaderState* p = presentReader(); if (!p) return -1;
+  for (int i = 0; i < nRecent; i++) if (recentTags[i].uid == p->uid) return i;
+  return -1;
 }
 
 // ---------------------------------------------------------------- persistence
@@ -816,7 +823,7 @@ static void runInstall(const SmJob& j, SmResult& r); static void installDone(con
 static volatile bool jobPending = false, resReady = false;
 static const char* TAG_FIELD = "spooldial_tag";
 static const char* LABEL_FIELD = "spooldial_label";       // boolean custom field: label still to print
-static int pendingArchive = -1, pendingFetch = -1, pendingTag = -1;   // follow-up jobs, queued when the worker is free
+static int pendingArchive = -1, pendingFetch = -1, pendingTag = -1, pendingReuseArchive = -1;   // follow-up jobs, queued when the worker is free
 static bool pendingLists = false;
 
 static String smBase() { String u = smUrl; u.trim(); while (u.endsWith("/")) u.remove(u.length() - 1);
@@ -1285,6 +1292,8 @@ static void smPoll() {                   // main loop: pick up a finished job
     }
     case J_CREATE: {
       applySpool(r); setStatus("New spool #" + String(r.id) + (r.needsLabel ? " - print a label" : " in Spoolman"), 0x40E060, 4000); beep(2600, 60);
+      if (pendingReuseArchive >= 0 && pendingReuseArchive != r.id) { logLine("Tag moved to spool #" + String(r.id) + ", archiving #" + String(pendingReuseArchive)); pendingArchive = pendingReuseArchive; }
+      pendingReuseArchive = -1;
       if (newSpoolWrite) {                                  // NEW button: tag gets the spool # (a reused tag is overwritten without asking again)
         newSpoolWrite = false; ReaderState* p = presentReader();
         if (p) { protectUid = p->uid; protectUntil = millis() + 5000; writeNow(); }
@@ -1871,7 +1880,7 @@ static int listCount() {
     case UI_SPOOLMENU: return SA_COUNT;
     case UI_SPOOLLIST: return max(1, (int)listIds.size());
     case UI_LOCLIST: return max(1, (int)cfg.locations.size());
-    case UI_NEWSPOOL: return nRecent + 1;
+    case UI_NEWSPOOL: return nRecent + 1 + (reuseTagIdx() >= 0 ? 1 : 0);
     case UI_NEWREVIEW: return 5;
     case UI_TEXT: return textTarget == T_SPOOL ? 2 + 10 : 3 + 26 + 26 + 10 + (int)strlen(TXT_SYMS);
     default: return 1;
@@ -1894,6 +1903,7 @@ static String listName(int i) {
     case UI_SPOOLLIST: return listIds.empty() ? String("No spools found") : listLabels[i];
     case UI_LOCLIST: return cfg.locations.empty() ? String("No locations (web page)") : cfg.locations[i];
     case UI_NEWSPOOL:
+      if (reuseTagIdx() >= 0) { if (i == 0) return "Reuse tag on reader"; i--; }
       if (i < nRecent) return recentTags[i].mat + " " + colorName(strtoul(recentTags[i].col.c_str(), nullptr, 16));
       return "Current selection";
     case UI_NEWREVIEW: { static const char* R[] = { "Type", "Brand", "Colour", "Create spool", "Cancel" }; return R[i]; }
@@ -1906,6 +1916,11 @@ static String listSub(int i) {
   if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
   if (ui == UI_SPOOLMENU && i == SA_LABEL) return selSpool < 0 ? String("") : smNeedsLabel ? String("needed - tap when printed") : String("printed - tap to flag");
   if (ui == UI_NEWSPOOL) {
+    int rt = reuseTagIdx();
+    if (rt >= 0) {
+      if (i == 0) { const TagInfo& t = recentTags[rt]; return t.mat + " " + colorName(strtoul(t.col.c_str(), nullptr, 16)) + (t.smId >= 0 ? ", was #" + String(t.smId) : String("")); }
+      i--;
+    }
     if (i < nRecent) return recentTags[i].brand + (recentTags[i].smId >= 0 ? "  spool #" + String(recentTags[i].smId) : String(""));
     return selMatName + " " + colorName(selRgb) + ", " + selBrandName;
   }
@@ -1913,6 +1928,7 @@ static String listSub(int i) {
     if (i == 0) return selMatName; if (i == 1) return selBrandName; if (i == 2) return colorName(selRgb);
     if (i == 3) {
       String w = (scaleBus != SB_NONE && scaleOk && grams >= 10 && curTare() > 0) ? String((int)roundf(max(0.0f, grams - curTare()))) + " g net" : String("no weight");
+      if (reuseOld >= 0) return w + ", reuse tag" + (reuseOldArchived ? String("") : ", archive #" + String(reuseOld));
       return w + (presentReader() ? ", write tag" : "");
     }
   }
@@ -1932,7 +1948,7 @@ static String listTitle() {
     case UI_SCAN: return "<  WI-FI NETWORK";
     case UI_SPOOLMENU: return selSpool >= 0 ? "<  SPOOL #" + String(selSpool) : String("<  SPOOL");
     case UI_SPOOLLIST: return "<  PICK A SPOOL"; case UI_LOCLIST: return "<  LOCATION";
-    case UI_NEWSPOOL: return "<  NEW SPOOL FROM"; case UI_NEWREVIEW: return "<  NEW SPOOL";
+    case UI_NEWSPOOL: return "<  NEW SPOOL FROM"; case UI_NEWREVIEW: return reuseOld >= 0 ? "<  REUSE TAG" : "<  NEW SPOOL";
     default: return "";
   }
 }
@@ -2140,6 +2156,7 @@ struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; b
 static AutoWeigh aw;
 static SmResult reuseFrom;
 static void reuseGo() { TagInfo t; t.ok = true; t.mat = reuseFrom.mat; t.col = reuseFrom.col; t.brand = reuseFrom.brand; applyTag(t);
+  reuseOld = reuseFrom.id; reuseOldArchived = reuseFrom.archived;
   selSpool = -1; smNeedsLabel = false; dirty = true; lastChange = millis(); openList(UI_NEWREVIEW, 3); }
 static void openReuse(const SmResult& r) {
   reuseFrom = r; aw.armed = false; logLine("Tag of spool #" + String(r.id) + (r.archived ? " (archived)" : " (empty)") + " - offer reuse");
@@ -2164,7 +2181,7 @@ static void backFromList() {
       break;
     case UI_SPOOLLIST: case UI_LOCLIST: openList(UI_SPOOLMENU, 0); break;
     case UI_PICK_MAT: case UI_PICK_BRAND: pickDone(); break;
-    case UI_NEWREVIEW: if (nRecent) openList(UI_NEWSPOOL, 0); else goHome(); break;
+    case UI_NEWREVIEW: reuseOld = -1; reuseOldArchived = false; if (nRecent) openList(UI_NEWSPOOL, 0); else goHome(); break;
     default: goHome();
   }
   sndUi(1800, 20);
@@ -2395,12 +2412,29 @@ static void chooseList() {
   switch (ui) {
     case UI_PICK_MAT: selMat = i; selMatName = MATERIALS[i].name; dirty = true; lastChange = millis(); pickDone(); sndUi(3200, 30); return;
     case UI_PICK_BRAND: selBrand = i; selBrandName = BRANDS[i]; dirty = true; lastChange = millis(); pickDone(); sndUi(3200, 30); return;
-    case UI_NEWSPOOL:                                   // copy a recent spool's details, then review
+    case UI_NEWSPOOL: {                                 // copy a recent spool's details (or the reused tag's), then review
+      int rt = reuseTagIdx(); reuseOld = -1; reuseOldArchived = false;
+      if (rt >= 0) {
+        if (i == 0) {                                   // reuse: same filament, the old spool gets archived
+          const TagInfo& t = recentTags[rt]; applyTag(t);
+          reuseOld = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == t.uid ? selSpool : -1);
+          if (reuseOld < 0) reuseOld = -2;              // tag not linked to a spool: just rewrite it
+          selSpool = -1; smNeedsLabel = false; dirty = true; lastChange = millis();
+          openList(UI_NEWREVIEW, 3); return;
+        }
+        i--;
+      }
       if (i < nRecent) { applyTag(recentTags[i]); dirty = true; lastChange = millis(); }
       openList(UI_NEWREVIEW, 3); return;
+    }
     case UI_NEWREVIEW:
       if (i <= 2) { pickBack = UI_NEWREVIEW; reviewCur = i; openPicker(i == 0 ? UI_PICK_MAT : i == 1 ? UI_PICK_BRAND : UI_PICK_COLOR); return; }
-      goHome(); if (i == 3) newSpoolGo(); return;
+      {
+        int old = reuseOld; bool arch = reuseOldArchived; reuseOld = -1; reuseOldArchived = false;
+        goHome();
+        if (i == 3) { pendingReuseArchive = (old >= 0 && !arch) ? old : -1; newSpoolGo(); }
+      }
+      return;
     case UI_SETTINGS: if (i < G_COUNT) openGroup(i); else goHome(); return;
     case UI_SETGRP: if (i < G_COUNTS[curGroup]) activateItem(curGroup, i); else openList(UI_SETTINGS, curGroup); return;
     case UI_SCAN:
