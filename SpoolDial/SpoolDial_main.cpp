@@ -41,7 +41,7 @@
 #include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
 #include <mbedtls/md.h>                      // HMAC-SHA256 for Snapmaker tag keys
 
-#define FW_VERSION "1.9.11"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.12"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -561,6 +561,18 @@ static void applyTag(const TagInfo& t) {
   // brand
   selBrand = -1; selBrandName = t.brand.length() ? t.brand : "Generic";
   for (int i = 0; i < NBRAND; i++) if (t.brand.equalsIgnoreCase(BRANDS[i])) { selBrand = i; selBrandName = BRANDS[i]; }
+}
+
+// the last three different spools read (newest first) - NEW offers them as a starting point
+static TagInfo recentTags[3]; static int nRecent = 0;
+static void rememberTag(const TagInfo& t) {
+  if (!t.ok) return;
+  int at = nRecent;                                     // already in the list? move it to the front
+  for (int i = 0; i < nRecent; i++) if (recentTags[i].uid == t.uid) { at = i; break; }
+  if (at == nRecent && nRecent < 3) nRecent++;
+  if (at >= 3) at = 2;
+  for (int i = at; i > 0; i--) recentTags[i] = recentTags[i - 1];
+  recentTags[0] = t;
 }
 
 static bool lastWriteOk = false;
@@ -1551,7 +1563,7 @@ static void apStop() {
 // Lists: turn or tap to move, press or tap the middle to choose. Hold the dial = back.
 // Hold the dial on the home screen = Settings.
 enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_SETGRP, UI_TEXT, UI_SCAN, UI_AP,
-              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO };
+              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO, UI_NEWSPOOL, UI_NEWREVIEW };
 static UiMode ui = UI_HOME;
 static int homeCur = 0;
 static int pickCursor = 0;
@@ -1809,6 +1821,8 @@ static int listCount() {
     case UI_SPOOLMENU: return SA_COUNT;
     case UI_SPOOLLIST: return max(1, (int)listIds.size());
     case UI_LOCLIST: return max(1, (int)cfg.locations.size());
+    case UI_NEWSPOOL: return nRecent + 1;
+    case UI_NEWREVIEW: return 5;
     case UI_TEXT: return textTarget == T_SPOOL ? 2 + 10 : 3 + 26 + 26 + 10 + (int)strlen(TXT_SYMS);
     default: return 1;
   }
@@ -1829,6 +1843,10 @@ static String listName(int i) {
     case UI_SPOOLMENU: return SPOOL_ACTS[i];
     case UI_SPOOLLIST: return listIds.empty() ? String("No spools found") : listLabels[i];
     case UI_LOCLIST: return cfg.locations.empty() ? String("No locations (web page)") : cfg.locations[i];
+    case UI_NEWSPOOL:
+      if (i < nRecent) return recentTags[i].mat + " " + colorName(strtoul(recentTags[i].col.c_str(), nullptr, 16));
+      return "Current selection";
+    case UI_NEWREVIEW: { static const char* R[] = { "Type", "Brand", "Colour", "Create spool", "Cancel" }; return R[i]; }
     default: return "";
   }
 }
@@ -1836,6 +1854,17 @@ static String listSub(int i) {
   if (ui == UI_SETGRP && i < G_COUNTS[curGroup]) return itemValue(curGroup, i);
   if (ui == UI_PICK_MAT && MATERIALS[i].tmin > 0) return String(MATERIALS[i].tmin) + "-" + String(MATERIALS[i].tmax) + " C";
   if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
+  if (ui == UI_NEWSPOOL) {
+    if (i < nRecent) return recentTags[i].brand + (recentTags[i].smId >= 0 ? "  spool #" + String(recentTags[i].smId) : String(""));
+    return selMatName + " " + colorName(selRgb) + ", " + selBrandName;
+  }
+  if (ui == UI_NEWREVIEW) {
+    if (i == 0) return selMatName; if (i == 1) return selBrandName; if (i == 2) return colorName(selRgb);
+    if (i == 3) {
+      String w = (scaleBus != SB_NONE && scaleOk && grams >= 10 && curTare() > 0) ? String((int)roundf(max(0.0f, grams - curTare()))) + " g net" : String("no weight");
+      return w + (presentReader() ? ", write tag" : "");
+    }
+  }
   if (ui == UI_PICK_BRAND) {
     float t = tareForName(BRANDS[i]);
     if (t <= 0) return String("empty spool: not set");
@@ -1852,6 +1881,7 @@ static String listTitle() {
     case UI_SCAN: return "<  WI-FI NETWORK";
     case UI_SPOOLMENU: return selSpool >= 0 ? "<  SPOOL #" + String(selSpool) : String("<  SPOOL");
     case UI_SPOOLLIST: return "<  PICK A SPOOL"; case UI_LOCLIST: return "<  LOCATION";
+    case UI_NEWSPOOL: return "<  NEW SPOOL FROM"; case UI_NEWREVIEW: return "<  NEW SPOOL";
     default: return "";
   }
 }
@@ -2036,8 +2066,11 @@ static void drawAp() {
 }
 
 // ---- navigation
-static void goHome() { ui = UI_HOME; needDraw = true; }
+static UiMode pickBack = UI_HOME; static int reviewCur = 3;   // pickers opened from the NEW review return there
+static void goHome() { ui = UI_HOME; needDraw = true; pickBack = UI_HOME; }
 static void openList(UiMode m, int cursor) { ui = m; pickCursor = cursor; needDraw = true; colorPrev = -1; sndUi(4200, 15); }
+static void pickDone() { if (pickBack == UI_NEWREVIEW) { pickBack = UI_HOME; openList(UI_NEWREVIEW, reviewCur); } else goHome(); }
+static void openNewSpool() { if (nRecent) openList(UI_NEWSPOOL, 0); else openList(UI_NEWREVIEW, 3); }
 static void openPicker(UiMode m) {
   if (m == UI_PICK_COLOR) openList(m, selSwatch >= 0 ? selSwatch : nearestSwatch(selRgb));
   else { ui = m; int c = listCurrent(); openList(m, c >= 0 ? c : 0); }
@@ -2068,6 +2101,8 @@ static void backFromList() {
       else openGroup(G_WIFI, textTarget == T_PASS ? 1 : 0);
       break;
     case UI_SPOOLLIST: case UI_LOCLIST: openList(UI_SPOOLMENU, 0); break;
+    case UI_PICK_MAT: case UI_PICK_BRAND: pickDone(); break;
+    case UI_NEWREVIEW: if (nRecent) openList(UI_NEWSPOOL, 0); else goHome(); break;
     default: goHome();
   }
   sndUi(1800, 20);
@@ -2166,6 +2201,7 @@ static void handleTagData(const TagInfo& t, const String& uid, bool manual) {
   lastTagUid = uid; lastActivity = millis();
   if (t.ok && cfg.autoWeigh && scaleBus != SB_NONE && !batch) { aw.armed = true; aw.uid = uid; aw.t = t; aw.at = millis(); }
   if (!t.ok) { setStatus(t.err + "  (" + uid.substring(0, 8) + ")", 0xFFC040, 4000); flash(0xFFC040, 400); tagSnd(1200, 80); return; }
+  { TagInfo r = t; r.uid = uid; if (r.smId < 0 && selSpool >= 0 && lastTagUid == uid) r.smId = selSpool; rememberTag(r); }
   logLine("Tag " + uid + ": " + t.mat + " " + t.brand + " #" + t.col + (t.note.length() ? " (" + t.note + ")" : "") + (t.readOnly ? " [read-only]" : "")
           + (t.weightG >= 0 ? " " + String(t.weightG) + " g" : "") + (t.smId >= 0 ? " spool #" + String(t.smId) : ""));
   String info = t.mat + " " + colorName(t.col.length() == 6 ? strtoul(t.col.c_str(), nullptr, 16) : selRgb) + (t.brand.length() ? " " + t.brand : "");
@@ -2185,11 +2221,10 @@ static void newSpoolGo() {
     setStatus("Creating spool in Spoolman...", 0x60C0FF, 8000);
   }
 }
+static void openNewSpool();                 // UI section: recent spools list / review screen
 static void newSpool() {
   if (!smOn) { setStatus("NEW makes a Spoolman spool - turn Spoolman on", 0xFFC040, 4000); sndUi(800, 120); return; }
-  String w = (scaleBus != SB_NONE && scaleOk && grams >= 10 && curTare() > 0) ? String((int)roundf(max(0.0f, grams - curTare()))) + " g net" : String("no weight");
-  askConfirm("Create new spool?", newSpoolGo, UI_HOME,
-             selMatName + " " + colorName(selRgb) + "|" + selBrandName + ", " + w + "|" + (presentReader() ? "and write the tag on the reader" : "in Spoolman"));
+  openNewSpool();
 }
 static void readNow() {
   ReaderState* p = presentReader();
@@ -2295,8 +2330,14 @@ static void spoolAction(int a) {
 static void chooseList() {
   int i = pickCursor;
   switch (ui) {
-    case UI_PICK_MAT: selMat = i; selMatName = MATERIALS[i].name; dirty = true; lastChange = millis(); goHome(); sndUi(3200, 30); return;
-    case UI_PICK_BRAND: selBrand = i; selBrandName = BRANDS[i]; dirty = true; lastChange = millis(); goHome(); sndUi(3200, 30); return;
+    case UI_PICK_MAT: selMat = i; selMatName = MATERIALS[i].name; dirty = true; lastChange = millis(); pickDone(); sndUi(3200, 30); return;
+    case UI_PICK_BRAND: selBrand = i; selBrandName = BRANDS[i]; dirty = true; lastChange = millis(); pickDone(); sndUi(3200, 30); return;
+    case UI_NEWSPOOL:                                   // copy a recent spool's details, then review
+      if (i < nRecent) { applyTag(recentTags[i]); dirty = true; lastChange = millis(); }
+      openList(UI_NEWREVIEW, 3); return;
+    case UI_NEWREVIEW:
+      if (i <= 2) { pickBack = UI_NEWREVIEW; reviewCur = i; openPicker(i == 0 ? UI_PICK_MAT : i == 1 ? UI_PICK_BRAND : UI_PICK_COLOR); return; }
+      goHome(); if (i == 3) newSpoolGo(); return;
     case UI_SETTINGS: if (i < G_COUNT) openGroup(i); else goHome(); return;
     case UI_SETGRP: if (i < G_COUNTS[curGroup]) activateItem(curGroup, i); else openList(UI_SETTINGS, curGroup); return;
     case UI_SCAN:
@@ -2467,8 +2508,8 @@ static void handleConfirm() {
 static void handleColor() {
   int d = encSteps(true);
   if (d) pickCursor = ((pickCursor + d) % NSW + NSW) % NSW;
-  auto choose = [&]() { selSwatch = pickCursor; selRgb = SWATCHES[pickCursor].rgb; dirty = true; lastChange = millis(); goHome(); sndUi(3200, 30); };
-  if (M5Dial.BtnA.wasHold()) { goHome(); sndUi(1800, 20); return; }
+  auto choose = [&]() { selSwatch = pickCursor; selRgb = SWATCHES[pickCursor].rgb; dirty = true; lastChange = millis(); pickDone(); sndUi(3200, 30); };
+  if (M5Dial.BtnA.wasHold()) { pickDone(); sndUi(1800, 20); return; }
   if (M5Dial.BtnA.wasClicked()) { choose(); return; }
   auto t = M5Dial.Touch.getDetail();
   if (t.wasPressed()) lastInput = millis();
@@ -2479,7 +2520,7 @@ static void handleColor() {
     if (r >= 90) {
       float a = atan2f(dy, dx) * RAD_TO_DEG + 90; if (a < 0) a += 360;
       pickCursor = (int)roundf(a / (360.0f / NSW)) % NSW; sndUi(5000, 10); needDraw = true;
-    } else { goHome(); sndUi(1800, 20); }
+    } else { pickDone(); sndUi(1800, 20); }
   }
   if (millis() - lastInput > 30000) goHome();
 }
