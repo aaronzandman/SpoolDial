@@ -41,7 +41,7 @@
 #include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
 #include <mbedtls/md.h>                      // HMAC-SHA256 for Snapmaker tag keys
 
-#define FW_VERSION "1.9.14"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.15"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -1928,7 +1928,7 @@ static String listSub(int i) {
     if (i == 0) return selMatName; if (i == 1) return selBrandName; if (i == 2) return colorName(selRgb);
     if (i == 3) {
       String w = (scaleBus != SB_NONE && scaleOk && grams >= 10 && curTare() > 0) ? String((int)roundf(max(0.0f, grams - curTare()))) + " g net" : String("no weight");
-      if (reuseOld >= 0) return w + ", reuse tag" + (reuseOldArchived ? String("") : ", archive #" + String(reuseOld));
+      if (reuseOld >= 0) return w + (reuseOldArchived ? String(", tag") : ", archive #" + String(reuseOld));   // short: fits the round screen
       return w + (presentReader() ? ", write tag" : "");
     }
   }
