@@ -41,7 +41,7 @@
 #include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
 #include <mbedtls/md.h>                      // HMAC-SHA256 for Snapmaker tag keys
 
-#define FW_VERSION "1.9.12"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.13"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -88,6 +88,7 @@ struct Cfg {
   // spoolman
   bool smOn = false; String smUrl = "http://"; bool smAutoSend = true, smArchivedNew = false, smTagField = true;
   bool smLists = false, smTares = false; String smLocation = ""; int smMismatch = 50, smArchiveBelow = 0;
+  bool smLabel = true;                      // new spools are flagged "needs label" in Spoolman
   // updates / security
   bool autoUpdate = true; bool beta = false; String webPass = "", apPass = "spooldial";
   // lists
@@ -645,7 +646,7 @@ static void cfgToJson(JsonDocument& d, bool withSecrets) {
   t["spool"] = cfg.wSpool; t["temps"] = cfg.wTemps; t["protect"] = cfg.protect; t["batch"] = cfg.batch;
   JsonObject sc = d["scale"].to<JsonObject>(); sc["unit"] = cfg.unit; sc["cal"] = cfg.cal; sc["fullNet"] = cfg.fullNet; sc["autoZero"] = cfg.autoZero;
   JsonObject sm = d["spoolman"].to<JsonObject>(); sm["on"] = cfg.smOn; sm["url"] = cfg.smUrl;
-  sm["autoSend"] = cfg.smAutoSend; sm["archivedNew"] = cfg.smArchivedNew; sm["tagField"] = cfg.smTagField;
+  sm["autoSend"] = cfg.smAutoSend; sm["archivedNew"] = cfg.smArchivedNew; sm["tagField"] = cfg.smTagField; sm["labelFlag"] = cfg.smLabel;
   sm["lists"] = cfg.smLists; sm["tares"] = cfg.smTares; sm["location"] = cfg.smLocation;
   sm["mismatch"] = cfg.smMismatch; sm["archiveBelow"] = cfg.smArchiveBelow;
   d["autoUpdate"] = cfg.autoUpdate; d["beta"] = cfg.beta;
@@ -675,7 +676,7 @@ static void cfgFromJson(JsonVariantConst d) {      // partial updates allowed: o
   getIf(t["spool"], cfg.wSpool); getIf(t["temps"], cfg.wTemps); getIf(t["protect"], cfg.protect); getIf(t["batch"], cfg.batch);
   JsonVariantConst sc = d["scale"]; getIf(sc["unit"], cfg.unit); getIf(sc["cal"], cfg.cal); getIf(sc["fullNet"], cfg.fullNet); getIf(sc["autoZero"], cfg.autoZero);
   JsonVariantConst sm = d["spoolman"]; getIf(sm["on"], cfg.smOn); getIf(sm["url"], cfg.smUrl);
-  getIf(sm["autoSend"], cfg.smAutoSend); getIf(sm["archivedNew"], cfg.smArchivedNew); getIf(sm["tagField"], cfg.smTagField);
+  getIf(sm["autoSend"], cfg.smAutoSend); getIf(sm["archivedNew"], cfg.smArchivedNew); getIf(sm["tagField"], cfg.smTagField); getIf(sm["labelFlag"], cfg.smLabel);
   getIf(sm["lists"], cfg.smLists); getIf(sm["tares"], cfg.smTares); getIf(sm["location"], cfg.smLocation);
   getIf(sm["mismatch"], cfg.smMismatch); getIf(sm["archiveBelow"], cfg.smArchiveBelow);
   getIf(d["autoUpdate"], cfg.autoUpdate); getIf(d["beta"], cfg.beta);
@@ -802,10 +803,10 @@ static void netApply() {                 // (re)start Wi-Fi to match the setting
 // ---- Spoolman worker
 // One job at a time runs in its own FreeRTOS task on core 0; the main loop picks up the result.
 enum JobType { J_NONE, J_FETCH, J_MEASURE, J_CREATE, J_PING, J_UPDCHECK, J_LIST, J_FINDTAG, J_SETTAG,
-               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH, J_INSTALL };
+               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH, J_INSTALL, J_LABEL };
 struct SmJob { JobType type = J_NONE; int id = -1; float gross = 0; float tare = 0; String mat, brand, col, colName, str;
                int mode = 0; std::vector<std::pair<int, float>> pend; };
-struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location;
+struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location; bool archived = false, needsLabel = false;
                   float tare = 0; float remaining = -1, initial = 0; String newVer, binUrl; bool forced = false; int mode = 0;
                   std::vector<int> ids; std::vector<String> labels;                  // spool list
                   std::vector<String> vNames; std::vector<float> vTares; std::vector<String> mats;   // Spoolman lists
@@ -814,6 +815,7 @@ static SmJob job; static SmResult res;
 static void runInstall(const SmJob& j, SmResult& r); static void installDone(const SmResult& r);
 static volatile bool jobPending = false, resReady = false;
 static const char* TAG_FIELD = "spooldial_tag";
+static const char* LABEL_FIELD = "spooldial_label";       // boolean custom field: label still to print
 static int pendingArchive = -1, pendingFetch = -1, pendingTag = -1;   // follow-up jobs, queued when the worker is free
 static bool pendingLists = false;
 
@@ -861,6 +863,8 @@ static void readSpool(JsonDocument& d, SmResult& r) {
   r.remaining = d["remaining_weight"] | -1.0f;
   r.initial = d["initial_weight"] | (d["filament"]["weight"] | 0.0f);
   r.location = String((const char*)(d["location"] | ""));
+  r.archived = d["archived"] | false;
+  r.needsLabel = String((const char*)(d["extra"][LABEL_FIELD] | "")) == "true";
 }
 
 // ---- firmware updates from GitHub releases (tag vX.Y.Z with an asset named SpoolDial.bin)
@@ -976,6 +980,27 @@ static bool smEnsureTagField() {          // custom spool field that holds the t
   code = smHttp("POST", String("/field/spool/") + TAG_FIELD, "{\"name\":\"SpoolDial tag\",\"field_type\":\"text\"}", d);
   ok = code == 200; return ok;
 }
+static bool smEnsureLabelField() {        // custom spool field "Needs label" (yes/no) - filter on it in Spoolman
+  static bool ok = false; if (ok) return true;
+  JsonDocument d; int code = smHttp("GET", "/field/spool", "", d);
+  if (code == 200) for (JsonObject f : d.as<JsonArray>()) if (String((const char*)(f["key"] | "")) == LABEL_FIELD) { ok = true; return true; }
+  code = smHttp("POST", String("/field/spool/") + LABEL_FIELD, "{\"name\":\"Needs label\",\"field_type\":\"boolean\",\"default_value\":\"false\"}", d);
+  ok = code == 200; return ok;
+}
+// a reused tag: take its ID off every other spool (archived ones too), so it only ever points at one spool
+static void smFreeTag(const String& uid, int keepId) {
+  if (!uid.length() || !smEnsureTagField()) return;
+  HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000); h.useHTTP10(true);
+  if (!h.begin(smBase() + "/spool?allow_archived=true&limit=1000")) return;
+  if (h.GET() != 200) { h.end(); return; }
+  JsonDocument f; f[0]["id"] = true; f[0]["extra"][TAG_FIELD] = true;
+  JsonDocument d; DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(f)); h.end();
+  if (e) return;
+  String want = "\"" + uid + "\""; std::vector<int> old;
+  for (JsonObject sp : d.as<JsonArray>()) if (String((const char*)(sp["extra"][TAG_FIELD] | "")) == want && (int)(sp["id"] | -1) != keepId) old.push_back(sp["id"] | -1);
+  JsonDocument q; q["extra"][TAG_FIELD] = "\"\""; String b; serializeJson(q, b);
+  for (int id : old) { JsonDocument r; smHttp("PATCH", "/spool/" + String(id), b, r); logLine("Tag " + uid + " freed from spool #" + String(id)); }
+}
 static String spoolEntryLabel(JsonObject s) {
   String l = "#" + String((int)(s["id"] | 0)) + " " + String((const char*)(s["filament"]["material"] | ""));
   String n = String((const char*)(s["filament"]["name"] | "")); if (n.length()) l += " " + n;
@@ -1054,10 +1079,12 @@ static void runJob(const SmJob& j, SmResult& r) {
       if (cfg.smLocation.length()) q["location"] = cfg.smLocation;
       if (cfg.smArchivedNew) q["archived"] = true;
       if (cfg.smTagField && j.str.length() && smEnsureTagField()) q["extra"][TAG_FIELD] = "\"" + j.str + "\"";
+      if (cfg.smLabel && smEnsureLabelField()) q["extra"][LABEL_FIELD] = "true";
       String b; serializeJson(q, b);
       code = smHttp("POST", "/spool", b, d);
       if (code != 200) { r.err = netErr(code, "spool"); return; }
       readSpool(d, r); r.ok = true;
+      if (cfg.smTagField && j.str.length()) smFreeTag(j.str, r.id);
       return;
     }
     case J_SETTAG: {                                        // remember this tag's ID on the spool
@@ -1065,6 +1092,7 @@ static void runJob(const SmJob& j, SmResult& r) {
       JsonDocument q; q["extra"][TAG_FIELD] = "\"" + j.str + "\""; String b; serializeJson(q, b);
       code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
       r.ok = code == 200; if (!r.ok) r.err = netErr(code, "tag");
+      if (r.ok) smFreeTag(j.str, j.id);
       return;
     }
     case J_FINDTAG: {                                       // which spool has this tag ID?
@@ -1076,7 +1104,7 @@ static void runJob(const SmJob& j, SmResult& r) {
       DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(f)); h.end();
       if (e) { r.err = "Spoolman list unreadable"; return; }
       String want = "\"" + j.str + "\"";
-      for (JsonObject s : d.as<JsonArray>()) if (String((const char*)(s["extra"][TAG_FIELD] | "")) == want) { r.id = s["id"]; break; }
+      for (JsonObject s : d.as<JsonArray>()) if (String((const char*)(s["extra"][TAG_FIELD] | "")) == want && (int)(s["id"] | -1) > r.id) r.id = s["id"];   // newest wins
       r.ok = true;                                          // r.id stays -1 when no spool has it
       return;
     }
@@ -1109,9 +1137,21 @@ static void runJob(const SmJob& j, SmResult& r) {
       return;
     }
     case J_ARCHIVE:
-      code = smHttp("PATCH", "/spool/" + String(j.id), "{\"archived\":true}", d);
+      {                                                     // archiving also frees the spool's tag for reuse
+        JsonDocument q; q["archived"] = true;
+        if (cfg.smTagField && smEnsureTagField()) q["extra"][TAG_FIELD] = "\"\"";
+        String b; serializeJson(q, b);
+        code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
+      }
       r.ok = code == 200; if (!r.ok) r.err = netErr(code, "archive");
       return;
+    case J_LABEL: {                                         // mode 1 = needs a label, 0 = label printed
+      if (!smEnsureLabelField()) { r.err = "Spoolman: can't add the label field"; return; }
+      JsonDocument q; q["extra"][LABEL_FIELD] = j.mode ? "true" : "false"; String b; serializeJson(q, b);
+      code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
+      r.ok = code == 200; if (!r.ok) r.err = netErr(code, "label");
+      return;
+    }
     case J_LISTS: {                                         // vendors (+ empty spool weights) and materials
       code = smHttp("GET", "/vendor", "", d);
       if (code != 200) { r.err = netErr(code, "vendors"); r.unreachable = code < 0; return; }
@@ -1182,16 +1222,19 @@ static bool updQueue(bool forced, bool channelSwitch = false) {   // the worker 
 }
 static void installUpdate(const String& ver, const String& url);
 static float smInitial = 0, smRemaining = -1;    // linked spool's full net weight / remaining (from Spoolman)
+static bool smNeedsLabel = false;               // linked spool still needs a printed label
 
 static void applySpool(const SmResult& r) {
   TagInfo t; t.ok = true; t.mat = r.mat; t.col = r.col; t.brand = r.brand;
   if (t.mat.length() || t.col.length() || t.brand.length()) applyTag(t);
-  selSpool = r.id; smTare = r.tare; smInitial = r.initial; smRemaining = r.remaining;
+  selSpool = r.id; smTare = r.tare; smInitial = r.initial; smRemaining = r.remaining; smNeedsLabel = r.needsLabel;
   dirty = true; lastChange = millis();
 }
 
 static void openSpoolList(const SmResult& r);   // UI (spool picker)
 static void writeNow(); static bool newSpoolWrite = false;   // NEW button: write the tag once the spool exists
+static uint32_t protectUntil = 0; static String protectUid;
+static void openReuse(const SmResult& r);     // UI: a tag from an archived / empty spool
 static void smPoll() {                   // main loop: pick up a finished job
   if (!resReady) return;
   SmResult r = res; resReady = false; needDraw = true;
@@ -1228,6 +1271,9 @@ static void smPoll() {                   // main loop: pick up a finished job
   switch (r.type) {
     case J_PING: if (r.forced || !offQ.size()) setStatus("Spoolman OK", 0x40E060); break;
     case J_FETCH: {
+      if (r.mode == 1 && (r.archived || (r.remaining >= 0 && r.remaining < 5)) && presentReader()) {   // tag of a used-up spool
+        openReuse(r); break;
+      }
       applySpool(r);
       String msg = "Spool #" + String(r.id) + "  " + selMatName + " " + colorName(selRgb);
       uint32_t col = 0x60C0FF;
@@ -1238,8 +1284,11 @@ static void smPoll() {                   // main loop: pick up a finished job
       setStatus(msg, col, 5000); beep(2400, 40); break;
     }
     case J_CREATE: {
-      applySpool(r); setStatus("New spool #" + String(r.id) + " in Spoolman", 0x40E060, 4000); beep(2600, 60);
-      if (newSpoolWrite) { newSpoolWrite = false; if (presentReader()) writeNow(); }   // NEW button: tag gets the spool #
+      applySpool(r); setStatus("New spool #" + String(r.id) + (r.needsLabel ? " - print a label" : " in Spoolman"), 0x40E060, 4000); beep(2600, 60);
+      if (newSpoolWrite) {                                  // NEW button: tag gets the spool # (a reused tag is overwritten without asking again)
+        newSpoolWrite = false; ReaderState* p = presentReader();
+        if (p) { protectUid = p->uid; protectUntil = millis() + 5000; writeNow(); }
+      }
       break;
     }
     case J_MEASURE:
@@ -1252,7 +1301,8 @@ static void smPoll() {                   // main loop: pick up a finished job
       break;
     case J_SETTAG: break;
     case J_SETLOC: setStatus("Spool #" + String(r.id) + " -> " + r.location, 0x40E060); break;
-    case J_ARCHIVE: setStatus("Spool #" + String(r.id) + " archived", 0x40E060); if (selSpool == r.id) { selSpool = -1; smTare = 0; dirty = true; lastChange = millis(); } break;
+    case J_LABEL: if (r.id == selSpool) smNeedsLabel = r.mode == 1; setStatus(r.mode ? "Spool #" + String(r.id) + " needs a label" : "Label done for #" + String(r.id), 0x40E060); break;
+    case J_ARCHIVE: setStatus("Spool #" + String(r.id) + " archived, tag free", 0x40E060); if (selSpool == r.id) { selSpool = -1; smTare = 0; dirty = true; lastChange = millis(); } break;
     case J_LISTS:
       smVendorName = r.vNames; smVendorTare = r.vTares;
       if (cfg.smLists) {
@@ -1339,7 +1389,7 @@ const SEC=[["Screen",[["screen.bright","Brightness","range",5,255],["screen.dimA
 ["tags.temps","Write print temperatures","bool"],["tags.protect","Protect written tags (press WRITE twice to overwrite)","bool"],["tags.batch","Batch mode","bool"]]],
 ["Scale",[["scale.unit","Units","sel",["grams","kg","% left"]],["scale.fullNet","Full spool net weight, g (for %)","num"],["scale.autoZero","Auto-zero: quietly correct small drift when the cradle is empty","bool"]]],
 ["Spoolman",[["spoolman.on","Spoolman on","bool"],["spoolman.url","Address, e.g. http://192.168.0.50:7912","text"],["spoolman.autoSend","Send the weight on every tag write","bool"],
-["spoolman.location","Location for new spools","text"],["spoolman.archivedNew","Create new spools as archived","bool"],["spoolman.tagField","Store each tag's ID on its spool","bool"],
+["spoolman.location","Location for new spools","text"],["spoolman.archivedNew","Create new spools as archived","bool"],["spoolman.tagField","Store each tag's ID on its spool","bool"],["spoolman.labelFlag","Flag new spools as needing a printed label","bool"],
 ["spoolman.mismatch","Flag weight differences above (g)","num"],["spoolman.archiveBelow","Archive automatically below (g, 0 = off)","num"],
 ["spoolman.lists","Use Spoolman's brands and materials","bool"],["spoolman.tares","Use Spoolman's empty-spool weights","bool"]]],
 ["Security",[["webPass","Password for this page (user: admin; empty = none)","pass"],["apPass","Phone-setup Wi-Fi password (8+ characters)","pass"]]],
@@ -1651,7 +1701,7 @@ static void drawNetBadge() {
   if (wc != WIFI_YELLOW || blinkOn) drawWifiIcon(66, 32, wc);          // left of the BATCH button
   if (smOn) { uint16_t sc = smColor(); if (sc != WIFI_YELLOW || blinkOn) drawSpoolIcon(174, 25, sc); }   // right of it
 }
-static String spoolLabel() { return smBusy() ? String("...") : selSpool >= 0 ? "#" + String(selSpool) : String("none"); }
+static String spoolLabel() { return smBusy() ? String("...") : selSpool >= 0 ? "#" + String(selSpool) + (smNeedsLabel ? " label" : "") : String("none"); }
 
 static void drawHome() {
   canvas.fillSprite(TFT_BLACK);
@@ -1741,7 +1791,7 @@ static const char* GROUP_NAMES[G_COUNT] = { "Wi-Fi", "Spoolman", "Screen", "Soun
 static const Item G_ITEMS[G_COUNT][8] = {
   { {"Network", K_ACTION}, {"Password", K_ACTION}, {"Status", K_INFO}, {"Web page", K_INFO}, {"Phone setup", K_ACTION} },
   { {"Spoolman", K_TOGGLE}, {"Address", K_ACTION}, {"Test connection", K_ACTION}, {"Send weight on write", K_TOGGLE},
-    {"Use Spoolman lists", K_TOGGLE}, {"Use Spoolman weights", K_TOGGLE}, {"Queued weights", K_INFO} },
+    {"Use Spoolman lists", K_TOGGLE}, {"Use Spoolman weights", K_TOGGLE}, {"Queued weights", K_INFO}, {"Flag new for label", K_TOGGLE} },
   { {"Brightness", K_NUM}, {"Dim after", K_NUM}, {"Dimmed level", K_NUM}, {"Screen off after", K_NUM}, {"Rotate 180", K_TOGGLE} },
   { {"Sound", K_TOGGLE}, {"Volume", K_NUM}, {"Dial clicks", K_TOGGLE}, {"Touch sounds", K_TOGGLE}, {"Tag sounds", K_TOGGLE} },
   { {"Auto-read tags", K_TOGGLE}, {"Reading replaces selection", K_TOGGLE}, {"Write weight", K_TOGGLE},
@@ -1750,7 +1800,7 @@ static const Item G_ITEMS[G_COUNT][8] = {
   { {"Auto update", K_TOGGLE}, {"Beta updates", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
   { {"Name", K_ACTION}, {"Lists, backup, security", K_INFO}, {"Restart", K_ACTION}, {"Factory reset", K_ACTION} },
 };
-static const int G_COUNTS[G_COUNT] = { 5, 7, 5, 5, 8, 5, 4, 4 };
+static const int G_COUNTS[G_COUNT] = { 5, 8, 5, 5, 8, 5, 4, 4 };
 static int curGroup = 0;
 static String hostName();
 
@@ -1768,7 +1818,7 @@ static String itemValue(int g, int i) {
       case 0: return onOff(smOn); case 1: { String u = smUrl; u.replace("http://", ""); return u.length() ? u : "not set"; }
       case 2: return smBusy() ? "testing..." : smReachable ? "reachable" : "tap to test";
       case 3: return onOff(cfg.smAutoSend); case 4: return onOff(cfg.smLists); case 5: return onOff(cfg.smTares);
-      case 6: return String(offQ.size()); } break;
+      case 6: return String(offQ.size()); case 7: return onOff(cfg.smLabel); } break;
     case G_SCREEN: switch (i) {
       case 0: return String(cfg.bright); case 1: return secs(cfg.dimAfter); case 2: return String(cfg.dimLevel);
       case 3: return secs(cfg.offAfter); case 4: return onOff(cfg.rot180); } break;
@@ -1805,9 +1855,9 @@ enum TextTarget { T_PASS, T_SMURL, T_SSID, T_SPOOL, T_NAME };
 static TextTarget textTarget = T_PASS;
 static String textBuf;
 static const char* TXT_SYMS = ".-_:/@!#$%&*+=?";
-enum SpoolAct { SA_NUMBER, SA_RECENT, SA_MATCH, SA_REWEIGH, SA_LOCATION, SA_ARCHIVE, SA_NEW, SA_UNLINK, SA_COUNT };
+enum SpoolAct { SA_NUMBER, SA_RECENT, SA_MATCH, SA_REWEIGH, SA_LOCATION, SA_ARCHIVE, SA_NEW, SA_LABEL, SA_UNLINK, SA_COUNT };
 static const char* SPOOL_ACTS[SA_COUNT] = { "Type a spool #", "Recent spools", "Matching spools", "Re-weigh now",
-                                            "Set location", "Archive spool", "New spool from selection", "Unlink" };
+                                            "Set location", "Archive spool", "New spool", "Label", "Unlink" };
 static std::vector<int> listIds; static std::vector<String> listLabels;   // spool picker
 static int adjOrig = 0;
 
@@ -1854,6 +1904,7 @@ static String listSub(int i) {
   if (ui == UI_SETGRP && i < G_COUNTS[curGroup]) return itemValue(curGroup, i);
   if (ui == UI_PICK_MAT && MATERIALS[i].tmin > 0) return String(MATERIALS[i].tmin) + "-" + String(MATERIALS[i].tmax) + " C";
   if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
+  if (ui == UI_SPOOLMENU && i == SA_LABEL) return selSpool < 0 ? String("") : smNeedsLabel ? String("needed - tap when printed") : String("printed - tap to flag");
   if (ui == UI_NEWSPOOL) {
     if (i < nRecent) return recentTags[i].brand + (recentTags[i].smId >= 0 ? "  spool #" + String(recentTags[i].smId) : String(""));
     return selMatName + " " + colorName(selRgb) + ", " + selBrandName;
@@ -2085,6 +2136,17 @@ static void openScan() {
 }
 static void openGroup(int g, int cursor = 0) { curGroup = g; openList(UI_SETGRP, cursor); }
 static void askConfirm(const String& t, void (*fn)(), UiMode back, const String& note = "") { confirmText = t; confirmNote = note; confirmFn = fn; confirmBack = back; ui = UI_CONFIRM; needDraw = true; }
+struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; bool force = false; int prev = -1; };
+static AutoWeigh aw;
+static SmResult reuseFrom;
+static void reuseGo() { TagInfo t; t.ok = true; t.mat = reuseFrom.mat; t.col = reuseFrom.col; t.brand = reuseFrom.brand; applyTag(t);
+  selSpool = -1; smNeedsLabel = false; dirty = true; lastChange = millis(); openList(UI_NEWREVIEW, 3); }
+static void openReuse(const SmResult& r) {
+  reuseFrom = r; aw.armed = false; logLine("Tag of spool #" + String(r.id) + (r.archived ? " (archived)" : " (empty)") + " - offer reuse");
+  askConfirm("Reuse this tag?", reuseGo, UI_HOME,
+             "It belongs to spool #" + String(r.id) + ",|" + String(r.archived ? "which is archived." : "which is empty.") + "|Press: new spool, same filament|Hold: leave it");
+  sndUi(1200, 120);
+}
 static void openSpoolList(const SmResult& r) {
   listIds = r.ids; listLabels = r.labels;
   if (listIds.empty()) { setStatus("No spools found", 0xFFC040); goHome(); return; }
@@ -2108,7 +2170,6 @@ static void backFromList() {
   sndUi(1800, 20);
 }
 
-static uint32_t protectUntil = 0; static String protectUid;
 static void writeNow() {
   ReaderState* p = presentReader();
   if (!p) { setStatus("No tag on a reader", 0xFFC040); sndUi(800, 150); return; }
@@ -2135,8 +2196,6 @@ static void writeNow() {
 }
 // ---- auto-weigh: a tag was read and the weight has settled -> weight onto that tag and to Spoolman.
 // Once per placement; the tag keeps its own material / colour / brand / temperatures.
-struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; bool force = false; int prev = -1; };
-static AutoWeigh aw;
 static int stableRef = INT_MIN; static uint32_t stableSince = 0;   // scale steady (within 2 g) since
 static bool writeTagData(Rc522& r, const TagInfo& t, int wg, int sid, String& err) {
   if (!isNtag(r)) { err = "Not an NTAG tag"; return false; }
@@ -2270,6 +2329,7 @@ static void activateItem(int g, int i) {
       if (i == 4) { cfg.smLists = !cfg.smLists; saveCfg(); if (cfg.smLists) smQueue(J_LISTS); else { buildLists(); resolveSel(); } }
       if (i == 5) { cfg.smTares = !cfg.smTares; saveCfg(); if (cfg.smTares) smQueue(J_LISTS); }
       if (i == 6 && !offQ.empty()) smQueue(J_FLUSH);
+      if (i == 7) { cfg.smLabel = !cfg.smLabel; saveCfg(); }
       break;
     case G_SCREEN: if (i == 4) { cfg.rot180 = !cfg.rot180; saveCfg(); applyScreen(); } break;
     case G_SOUND:
@@ -2323,7 +2383,10 @@ static void spoolAction(int a) {
       if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
       askConfirm("Archive spool #" + String(selSpool) + "?", []() { smQueue(J_ARCHIVE, selSpool); goHome(); }, UI_SPOOLMENU); return;
     case SA_NEW: goHome(); newSpool(); return;
-    case SA_UNLINK: selSpool = -1; smTare = 0; smInitial = 0; dirty = true; lastChange = millis(); goHome(); return;
+    case SA_LABEL:
+      if (selSpool < 0) { setStatus("No spool linked", 0xFFC040); goHome(); return; }
+      if (smQueue(J_LABEL, selSpool, "", smNeedsLabel ? 0 : 1)) setStatus("Saving...", 0x60C0FF); goHome(); return;
+    case SA_UNLINK: selSpool = -1; smTare = 0; smInitial = 0; smNeedsLabel = false; dirty = true; lastChange = millis(); goHome(); return;
   }
 }
 
