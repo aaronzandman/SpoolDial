@@ -22,7 +22,7 @@
 // Reading: put a tagged spool on a reader and its material/colour/brand are loaded
 // so you can check or change them, then press to (re)write.
 
-#define FW_VERSION "1.9.16"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.17"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 #include "spooldial.h"
 extern const char kFwVersion[] = FW_VERSION;      // for the other .cpp files (see spooldial.h)
