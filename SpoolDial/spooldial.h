@@ -220,7 +220,7 @@ void netApply();
 extern SmJob job;
 extern volatile bool jobPending;
 extern volatile bool resReady;
-extern int pendingArchive;
+extern int pendingArchive; extern int pendingOpened;
 extern int pendingFetch;
 extern int pendingReuseArchive;
 extern int pendingTag;

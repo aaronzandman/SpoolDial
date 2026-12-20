@@ -77,6 +77,7 @@ SmJob job; static SmResult res;
 volatile bool jobPending = false; volatile bool resReady = false;
 static const char* TAG_FIELD = "spooldial_tag";
 static const char* LABEL_FIELD = "spooldial_label";       // boolean custom field: label still to print
+int pendingOpened = -1;   // a "Boxed" spool that was just weighed: set its location to "Opened"
 int pendingArchive = -1; int pendingFetch = -1; int pendingTag = -1; int pendingReuseArchive = -1;   // follow-up jobs, queued when the worker is free
 bool pendingLists = false;
 
@@ -590,6 +591,7 @@ void smPoll() {                   // main loop: pick up a finished job
     }
     case J_MEASURE:
       smTare = r.tare > 0 ? r.tare : smTare; smRemaining = r.remaining; if (r.initial > 0) smInitial = r.initial;
+      if (r.location.equalsIgnoreCase("Boxed")) pendingOpened = r.id;   // weighed on the scale: it's out of its box (queued next)
       setStatus("Spool #" + String(r.id) + (r.remaining >= 0 ? "  " + String((int)roundf(r.remaining)) + " g left" : "  updated"), 0x40E060, 4000);
       if (cfg.smArchiveBelow > 0 && r.remaining >= 0 && r.remaining < cfg.smArchiveBelow) { pendingArchive = r.id; }
       break;

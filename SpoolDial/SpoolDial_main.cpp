@@ -258,6 +258,7 @@ void loop() {
     if (pendingFetch >= 0) { if (smQueue(J_FETCH, pendingFetch, "", 1, true)) pendingFetch = -1; }
     else if (pendingTag >= 0 && lastTagUid.length()) { if (smQueue(J_SETTAG, pendingTag, lastTagUid, 0, true)) pendingTag = -1; }
     else if (pendingArchive >= 0) { if (smQueue(J_ARCHIVE, pendingArchive, "", 0, true)) pendingArchive = -1; }
+    else if (pendingOpened >= 0) { if (smQueue(J_SETLOC, pendingOpened, "Opened", 0, true)) pendingOpened = -1; }
     else if (!offQ.empty() && smReachable) { static uint32_t lastFlush = 0; if (millis() - lastFlush > 30000) { lastFlush = millis(); smQueue(J_FLUSH, -1, "", 0, true); } }
   }
 
