@@ -124,6 +124,7 @@ static void readSpool(JsonDocument& d, SmResult& r) {
   r.remaining = d["remaining_weight"] | -1.0f;
   r.initial = d["initial_weight"] | (d["filament"]["weight"] | 0.0f);
   r.location = String((const char*)(d["location"] | ""));
+  r.fname = String((const char*)(d["filament"]["name"] | ""));
   r.archived = d["archived"] | false;
   r.needsLabel = String((const char*)(d["extra"][LABEL_FIELD] | "")) == "true";
 }
@@ -283,7 +284,7 @@ static void runJob(const SmJob& j, SmResult& r) {
     case J_FETCH:
       code = smHttp("GET", "/spool/" + String(j.id), "", d);
       if (code == 200) { readSpool(d, r); r.ok = true; }
-      else { r.err = code == 404 ? "Spool #" + String(j.id) + " not found" : netErr(code, "spool"); r.unreachable = code < 0; }
+      else { r.id = j.id; r.err = code == 404 ? "Spool #" + String(j.id) + " not found" : netErr(code, "spool"); r.unreachable = code < 0; }
       return;
     case J_MEASURE: {
       String b = "{\"weight\":" + String(j.gross, 1) + "}";
@@ -485,8 +486,31 @@ bool updQueue(bool forced, bool channelSwitch) {   // the worker task does the n
 float smInitial = 0; float smRemaining = -1;    // linked spool's full net weight / remaining (from Spoolman)
 bool smNeedsLabel = false;               // linked spool still needs a printed label
 
+// The colour word in a Spoolman filament name ("Matte Black", "Dark Grey PETG"), as a swatch name, so the screen says what
+// the spool is called rather than guessing from its hex (a near-black #1B1B1D would otherwise read "Dark gray").
+String smColName; uint32_t smColRgb = 0;
+int staleSpool = -1;
+static int tagPrevSel = -1;                           // the selection a tag's spool id replaced
+static String colourWordOf(String n) {               // "" when there's none, or several colours (dual / mixed names)
+  n.toLowerCase(); n.replace("grey", "gray"); n = " " + n + " ";
+  for (char& c : n) if (!isalnum((unsigned char)c)) c = ' ';
+  static const char* const extra[] = {"Dark gray", "Silver", "Gold", "Beige", "Skin", "Copper", "Bronze", "Transparent",
+                                      "Clear", "Natural", "Magenta", "Cyan", "Lavender", "Sky blue", "Dark blue", "Dark red"};
+  std::vector<String> hits;
+  auto tryName = [&](const String& name) { String w = name; w.toLowerCase(); if (n.indexOf(" " + w + " ") >= 0) hits.push_back(name); };
+  for (int i = 0; i < N_BUILTIN_SW; i++) tryName(BUILTIN_SW[i].name);
+  for (auto e : extra) tryName(e);
+  String best; int distinct = 0;                      // drop a hit that's part of a longer one ("green" in "dark green")
+  for (auto& h : hits) {
+    String hl = h; hl.toLowerCase(); bool inner = false;
+    for (auto& o : hits) { String ol = o; ol.toLowerCase(); if (ol != hl && ol.indexOf(hl) >= 0) inner = true; }
+    if (!inner) { distinct++; if (h.length() > best.length()) best = h; }
+  }
+  return distinct == 1 ? best : String("");
+}
 static void applySpool(const SmResult& r) {
   TagInfo t; t.ok = true; t.mat = r.mat; t.col = r.col; t.brand = r.brand;
+  smColName = colourWordOf(r.fname); smColRgb = r.col.length() == 6 ? hexToRgb(r.col) : 0;
   if (t.mat.length() || t.col.length() || t.brand.length()) applyTag(t);
   selSpool = r.id; smTare = r.tare; smInitial = r.initial; smRemaining = r.remaining; smNeedsLabel = r.needsLabel;
   dirty = true; lastChange = millis();
@@ -521,6 +545,16 @@ void smPoll() {                   // main loop: pick up a finished job
     offQ = keep; saveOffQ();
     if (r.done) setStatus("Sent " + String(r.done) + " saved weight(s) to Spoolman", 0x40E060);
     smReachable = r.ok; return;
+  }
+  if (!r.ok && r.type == J_FETCH && r.id >= 0 && r.err.endsWith("not found")) {   // a tag's spool that Spoolman no longer has
+    staleSpool = r.id; smReachable = true;
+    if (selSpool == r.id) {                           // go back to what was selected before the tag (e.g. a spool sent from SpoolScan)
+      selSpool = tagPrevSel != r.id ? tagPrevSel : -1; smTare = 0; dirty = true; lastChange = millis();
+      if (selSpool >= 0) smQueue(J_FETCH, selSpool, "", 0, true);
+    }
+    logLine("Spool #" + String(r.id) + " is not in Spoolman; the tag gets " + (selSpool >= 0 ? "#" + String(selSpool) : String("a new spool")) + " when written");
+    setStatus("Tag's spool #" + String(r.id) + " is gone" + (selSpool >= 0 ? " - using #" + String(selSpool) : ""), 0xFFC040, 6000);
+    beep(600, 150); tagPrevSel = -1; return;
   }
   if (!r.ok) {
     smReachable = !r.unreachable;
@@ -582,6 +616,8 @@ void smPoll() {                   // main loop: pick up a finished job
 
 void onTagSpoolId(int id) {        // a tag carried a Spoolman id: link it and pull the details
   if (id < 0) return;
+  if (id == staleSpool) return;                       // Spoolman said this spool is gone: keep what's selected
+  if (selSpool != id) tagPrevSel = selSpool;
   selSpool = id; smTare = 0;
   if (smOn && wifiUp()) smQueue(J_FETCH, id, "", 1);
 }

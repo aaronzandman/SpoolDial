@@ -613,7 +613,8 @@ static bool writeTagData(Rc522& r, const TagInfo& t, int wg, int sid, String& er
   return true;
 }
 float awTare() {                     // empty-spool weight for the tag on the reader
-  const TagInfo& t = aw.t;
+  TagInfo t = aw.t;
+  if (t.smId >= 0 && t.smId == staleSpool) t.smId = -1;   // the tag's spool is gone from Spoolman: use the selected one
   int sid = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == aw.uid ? selSpool : -1);
   float tare = (t.brand.length() == 0 || t.brand.equalsIgnoreCase(selBrandName)) ? curTare() : tareForName(t.brand);
   if (tare <= 0 && sid >= 0 && sid == selSpool && smTare > 0) tare = smTare;

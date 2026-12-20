@@ -60,7 +60,7 @@ enum JobType { J_NONE, J_FETCH, J_MEASURE, J_CREATE, J_PING, J_UPDCHECK, J_LIST,
                J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH, J_INSTALL, J_LABEL };
 struct SmJob { JobType type = J_NONE; int id = -1; float gross = 0; float tare = 0; String mat, brand, col, colName, str;
                int mode = 0; std::vector<std::pair<int, float>> pend; };
-struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location; bool archived = false, needsLabel = false;
+struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location, fname; bool archived = false, needsLabel = false;
                   float tare = 0; float remaining = -1, initial = 0; String newVer, binUrl; bool forced = false; int mode = 0;
                   std::vector<int> ids; std::vector<String> labels;                  // spool list
                   std::vector<String> vNames; std::vector<float> vTares; std::vector<String> mats;   // Spoolman lists
@@ -242,6 +242,8 @@ extern uint32_t protectUntil;
 extern String protectUid;
 void smPoll();
 void onTagSpoolId(int id);
+extern String smColName; extern uint32_t smColRgb;   // the selected spool's colour word from its Spoolman filament name
+extern int staleSpool;                               // a spool id a tag carries that Spoolman no longer has
 
 // --- web.cpp
 extern String webNewPass;

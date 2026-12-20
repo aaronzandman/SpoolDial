@@ -20,6 +20,7 @@ int nearestSwatch(uint32_t rgb) {
 }
 
 String colorName(uint32_t rgb) {
+  if (selSpool >= 0 && smColName.length() && rgb == smColRgb) return smColName;   // the spool's own colour word from Spoolman
   for (int i = 0; i < NSW; i++) if (SWATCHES[i].rgb == rgb) return SWATCHES[i].name;
   float r = ((rgb >> 16) & 0xFF) / 255.f, g = ((rgb >> 8) & 0xFF) / 255.f, b = (rgb & 0xFF) / 255.f;
   float mx = max(r, max(g, b)), mn = min(r, min(g, b)), l = (mx + mn) / 2, d = mx - mn;
