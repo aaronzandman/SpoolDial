@@ -9,7 +9,9 @@
       "Read(docs/**/*.pdf)",
       "Read(**/*.zip)",
       "Read(**/*.stl)",
-      "Read(LICENSES/**)"
+      "Read(LICENSES/**)",
+      "Read(SpoolDial/Rc522.cpp)",
+      "Read(SpoolDial/Rc522.h)"
     ]
   }
 }

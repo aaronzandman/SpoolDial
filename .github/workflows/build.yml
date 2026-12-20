@@ -39,3 +39,12 @@ jobs:
           arduino-cli lib install "M5Dial@1.0.3" "M5Unified@0.3.1" "M5GFX@0.3.1" "ArduinoJson@7.4.2"
       - name: Compile both sketches
         run: tools/build.sh all
+      - name: Keep the firmware for testing (flash SpoolDial.ino.bin at 0x10000; settings are kept)
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: |
+            build/SpoolDial/SpoolDial.ino.bin
+            build/StandBy/StandBy.ino.bin
+          if-no-files-found: error
+          retention-days: 7

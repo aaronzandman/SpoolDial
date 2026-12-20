@@ -164,6 +164,8 @@ void zeroScale();
 extern std::vector<String> smVendorName;
 extern std::vector<float> smVendorTare;
 float tareForName(const String& b);
+size_t brandCatalogCount();                 // brand_catalog.h is included only by scale.cpp (one copy in flash)
+const char* brandCatalogName(size_t i);
 float tareFor(int);
 void setTare(int, float g);
 

@@ -62,6 +62,8 @@ void zeroScale() {
 // empty-spool weights, by brand name (user table; Spoolman's vendor weights when that option is on)
  
 std::vector<String> smVendorName; std::vector<float> smVendorTare;
+size_t brandCatalogCount() { return sizeof(BRAND_CATALOG) / sizeof(BRAND_CATALOG[0]); }
+const char* brandCatalogName(size_t i) { return BRAND_CATALOG[i].name; }
 static float catalogTare(const String& b) {
   String n = normBrand(b); if (!n.length()) return 0;
   for (auto& c : BRAND_CATALOG) if (normBrand(c.name) == n) return c.g;

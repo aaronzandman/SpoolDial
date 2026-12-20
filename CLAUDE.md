@@ -42,8 +42,8 @@ Open the file for the area you're changing; `SpoolDial/spooldial.h` lists what e
 - `docs/**/*.pdf`: binary. For text, run `pdftotext docs/SpoolDial-User-Guide.pdf -`.
 - `LICENSES/**`: long legal text that never changes.
 - `SpoolDial/Rc522.*`: vendored library; treat as fixed.
-`.claude/settings.json` denies Read on the first four. When searching, exclude them:
-`grep -rn --exclude=ca_bundle.h --exclude-dir=hardware PATTERN SpoolDial StandBy`.
+`.claude/settings.json` denies Read on all of these. When searching, exclude them:
+`grep -rn --exclude=ca_bundle.h --exclude='Rc522.*' --exclude-dir=hardware PATTERN SpoolDial StandBy`.
 
 ## Build
 - `tools/build.sh all` (or `SpoolDial` / `StandBy`). Same board, flash size, partitions and size limit
@@ -70,6 +70,8 @@ Never bump FW_VERSION or push to main without the owner's go-ahead: it ships to 
 ## Generated files
 - `SpoolDial/brand_catalog.h` comes from `tools/gen_brand_catalog.py`; `SpoolDial/ca_bundle.h` from
   `tools/gen_ca_bundle.py`. Edit the scripts and regenerate; never edit the headers.
+- `brand_catalog.h` is included only by `scale.cpp` (one copy in flash); other files use
+  `brandCatalogCount()` / `brandCatalogName(i)` from spooldial.h.
 - `ca_bundle.h` is included only by `net.cpp` (one copy in flash); other files use it through the
   `CA_BUNDLE` / `CA_BUNDLE_LEN` macros in spooldial.h. Don't include it anywhere else.
 

@@ -27,7 +27,6 @@
 #include "spooldial.h"
 extern const char kFwVersion[] = FW_VERSION;      // for the other .cpp files (see spooldial.h)
 extern const char kUpdateRepo[] = UPDATE_REPO;
-#include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
 
 // ---------------------------------------------------------------- data (user-editable lists)
 // Everything the user can change lives in Cfg (below) and is stored as JSON in NVS. NVS is not
@@ -89,10 +88,11 @@ void buildLists() {
   if (SWATCHES.empty()) SWATCHES.push_back(BUILTIN_SW[0]);
   MATERIALS = cfg.mats; if (MATERIALS.empty()) MATERIALS.push_back(DEF_MATS[0]);
   BRANDS = cfg.brands; if (BRANDS.empty()) BRANDS.push_back("Generic");
-  for (auto& c : BRAND_CATALOG) {                       // then every other brand SpoolmanDB knows (weights built in)
-    bool have = false; String n = normBrand(c.name);
+  for (size_t i = 0; i < brandCatalogCount(); i++) {  // then every other brand SpoolmanDB knows (weights built in)
+    const char* name = brandCatalogName(i);
+    bool have = false; String n = normBrand(name);
     for (auto& b : BRANDS) if (normBrand(b) == n) { have = true; break; }
-    if (!have) BRANDS.push_back(c.name);
+    if (!have) BRANDS.push_back(name);
   }
 }
 
