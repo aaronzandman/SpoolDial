@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(tools/build.sh:*)"
+    ],
+    "deny": [
+      "Read(SpoolDial/ca_bundle.h)",
+      "Read(hardware/**)",
+      "Read(docs/**/*.pdf)",
+      "Read(**/*.zip)",
+      "Read(**/*.stl)",
+      "Read(LICENSES/**)"
+    ]
+  }
+}
