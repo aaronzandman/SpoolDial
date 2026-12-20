@@ -41,7 +41,7 @@
 #include "brand_catalog.h"                   // empty-spool weights of 76 brands (SpoolmanDB, MIT)
 #include <mbedtls/md.h>                      // HMAC-SHA256 for Snapmaker tag keys
 
-#define FW_VERSION "1.9.15"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.16"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 
 // ---------------------------------------------------------------- data (user-editable lists)
@@ -291,6 +291,13 @@ static bool scaleSelect() {
 }
 static bool probe(uint8_t addr) { return M5.Ex_I2C.scanID(addr, 100000); }
 
+static void probeScale() {
+  if (probe(SCALE_ADDR)) scaleBus = SB_A;
+  else if (exUse(PB_P1, PB_P2) && probe(SCALE_ADDR)) scaleBus = SB_B12;
+  else if (exUse(PB_P2, PB_P1) && probe(SCALE_ADDR)) scaleBus = SB_B21;
+  else scaleBus = SB_NONE;
+  exPortA();
+}
 static void detectHardware() {
   exPortA();
   hasExt = probe(RFID_ADDR);
@@ -309,8 +316,16 @@ static bool readScale() {
   if (ok) { float f; memcpy(&f, d, 4); if (isfinite(f)) { gramsRaw = f; grams = f * cfg.cal; } else ok = false; }
   return ok;
 }
+// Boot zero: the Mini Scales starts each power-up reading the empty cradle's weight. The first zero after
+// power-up remembers that reading ("cradle"), so the next boot can zero by itself when it sees the same weight.
+static float bootCradle = 0;              // remembered empty-cradle reading at power-up (0 = not known yet)
+static bool zeroedSinceBoot = false;
 static void zeroScale() {
   if (scaleBus == SB_NONE || !scaleSelect()) return;
+  if (!zeroedSinceBoot && scaleOk && fabsf(grams) > 8.0f && fabsf(grams) < 3000.0f) {
+    bootCradle = grams; prefs.putFloat("cradle", grams);
+  }
+  zeroedSinceBoot = true;
   uint8_t one = 1;
   M5.Ex_I2C.writeRegister(SCALE_ADDR, 0x50, &one, 1, 400000);
 }
@@ -2588,6 +2603,16 @@ static void drawZero() {
 static void handleZero() {
   encSteps();
   auto t = M5Dial.Touch.getDetail();
+  // zero by itself once the reading has been steady for 2 s: already ~0, or the same empty cradle as last time
+  if (scaleOk && stableRef != INT_MIN && millis() - stableSince >= 2000 && millis() > 4000) {
+    if (fabsf(grams) < 8.0f) { zeroedSinceBoot = true; ui = UI_HOME; needDraw = true; setStatus("Scale ready", 0x40E060, 3000); return; }
+    float tol = max(25.0f, bootCradle * 0.10f);
+    if (bootCradle > 0 && fabsf(grams - bootCradle) <= tol) {
+      logLine("Boot zero: cradle " + String(grams, 1) + " g (remembered " + String(bootCradle, 1) + " g)");
+      zeroScale(); stableRef = INT_MIN; ui = UI_HOME; needDraw = true;
+      setStatus("Scale zeroed", 0x40E060, 3000); sndUi(2600, 60); return;
+    }
+  }
   if (M5Dial.BtnA.wasHold() || millis() > zeroAskUntil) { ui = UI_HOME; needDraw = true; setStatus("Scale not zeroed", 0xFFC040, 3000); return; }
   if (M5Dial.BtnA.wasClicked() || t.wasReleased()) {
     zeroScale(); stableRef = INT_MIN; ui = UI_HOME; needDraw = true;
@@ -2787,7 +2812,8 @@ void setup() {
   if (intVer == 0x00 || intVer == 0xFF) snprintf(vb, sizeof vb, "Dial reader NOT FOUND (%02X)", intVer);
   else snprintf(vb, sizeof vb, "Reader OK%s%s", hasExt ? " +Port A" : "", scaleBus != SB_NONE ? " +scale" : "");
   setStatus(vb, (intVer == 0x00 || intVer == 0xFF) ? 0xFF5050 : 0xA0A0A0, 5000);
-  if (scaleBus != SB_NONE) { ui = UI_ZERO; zeroAskUntil = millis() + 120000; needDraw = true; }   // ask to clear + zero
+  bootCradle = prefs.getFloat("cradle", 0);
+  if (scaleBus != SB_NONE) { ui = UI_ZERO; zeroAskUntil = millis() + 120000; needDraw = true; }   // zero (by itself if the cradle is empty)
   sndUi(2500, 40);
 }
 
@@ -2843,6 +2869,12 @@ void loop() {
   }
 
   static uint32_t lastPoll = 0, lastScale = 0, lastTick = 0, lastNet = 0;
+  // the Mini Scales can start later than the Dial: keep looking for it for 15 s after power-up
+  static uint32_t lastProbe = 0;
+  if (scaleBus == SB_NONE && millis() < 15000 && millis() - lastProbe > 1000) {
+    lastProbe = millis(); probeScale();
+    if (scaleBus != SB_NONE) { logLine("Scale found late"); if (ui == UI_HOME) { ui = UI_ZERO; zeroAskUntil = millis() + 120000; needDraw = true; } }
+  }
   static int which = 0, lastG = INT_MIN;
   static bool lastStatus = false, lastFlash = false, lastSeen = false, lastUp = false;
   uint32_t now = millis();
