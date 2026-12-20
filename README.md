@@ -20,8 +20,10 @@ plus a few M3 screws and NTAG215 stickers:
 | M5Stack Unit RFID 2 (U031-B) | [170-U031-B](https://www.mouser.com/en/ProductDetail/M5Stack/U031-B?qs=TCDPyi3sCW2JMjVBGkA7DA%3D%3D) | $4.95 |
 
 Full bill of materials, screws and filament: [`hardware/`](hardware/README.md). Print the station in PETG with **supports off**, since the
-supports are built into the models, flash the firmware, and tell us how it goes in
-[Issues](https://github.com/aaronzandman/SpoolDial/issues).
+supports are built into the models, flash the firmware, and tell us how it goes:
+
+- **Questions, ideas, photos of your build:** [Discussions](https://github.com/aaronzandman/SpoolDial/discussions)
+- **Something broken:** [Issues](https://github.com/aaronzandman/SpoolDial/issues). Include your firmware version (Settings > Updates > Version).
 
 ## User guide
 [SpoolDial User Guide (PDF)](docs/SpoolDial-User-Guide.pdf): building the station, wiring, first start and every
