@@ -180,19 +180,20 @@ static int homeHit(int tx, int ty) {
 // ---- settings model: groups of items
 
 static const char* GROUP_NAMES[G_COUNT] = { "Wi-Fi", "Spoolman", "Screen", "Sound", "Tags", "Scale", "Updates", "Device" };
-static const Item G_ITEMS[G_COUNT][8] = {
+static const Item G_ITEMS[G_COUNT][9] = {
   { {"Network", K_ACTION}, {"Password", K_ACTION}, {"Status", K_INFO}, {"Web page", K_INFO}, {"Phone setup", K_ACTION} },
   { {"Spoolman", K_TOGGLE}, {"Address", K_ACTION}, {"Test connection", K_ACTION}, {"Send weight on write", K_TOGGLE},
     {"Use Spoolman lists", K_TOGGLE}, {"Use Spoolman weights", K_TOGGLE}, {"Queued weights", K_INFO}, {"Flag new for label", K_TOGGLE} },
   { {"Brightness", K_NUM}, {"Dim after", K_NUM}, {"Dimmed level", K_NUM}, {"Screen off after", K_NUM}, {"Rotate 180", K_TOGGLE} },
   { {"Sound", K_TOGGLE}, {"Volume", K_NUM}, {"Dial clicks", K_TOGGLE}, {"Touch sounds", K_TOGGLE}, {"Tag sounds", K_TOGGLE} },
   { {"Auto-read tags", K_TOGGLE}, {"Reading replaces selection", K_TOGGLE}, {"Write weight", K_TOGGLE},
-    {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE}, {"Auto-weigh", K_TOGGLE} },
+    {"Write spool #", K_TOGGLE}, {"Write temperatures", K_TOGGLE}, {"Protect written tags", K_TOGGLE}, {"Batch mode", K_TOGGLE}, {"Auto-weigh", K_TOGGLE},
+    {"Copy a tag", K_ACTION} },
   { {"Units", K_CHOICE}, {"Zero scale", K_ACTION}, {"Full spool (g)", K_NUM}, {"Calibrate", K_INFO}, {"Auto-zero", K_TOGGLE} },
   { {"Auto update", K_TOGGLE}, {"Beta updates", K_TOGGLE}, {"Check now", K_ACTION}, {"Version", K_INFO} },
   { {"Name", K_ACTION}, {"Lists, backup, security", K_INFO}, {"Restart", K_ACTION}, {"Factory reset", K_ACTION} },
 };
-static const int G_COUNTS[G_COUNT] = { 5, 8, 5, 5, 8, 5, 4, 4 };
+static const int G_COUNTS[G_COUNT] = { 5, 8, 5, 5, 9, 5, 4, 4 };
 static int curGroup = 0;
 
 static String onOff(bool b) { return b ? "On" : "Off"; }
@@ -219,7 +220,7 @@ static String itemValue(int g, int i) {
     case G_TAGS: switch (i) {
       case 0: return onOff(cfg.autoRead); case 1: return cfg.readReplace ? "Yes" : "Only show";
       case 2: return onOff(cfg.wWeight); case 3: return onOff(cfg.wSpool); case 4: return onOff(cfg.wTemps);
-      case 5: return onOff(cfg.protect); case 6: return onOff(cfg.batch); case 7: return onOff(cfg.autoWeigh); } break;
+      case 5: return onOff(cfg.protect); case 6: return onOff(cfg.batch); case 7: return onOff(cfg.autoWeigh); case 8: return "start"; } break;
     case G_SCALE: switch (i) {
       case 0: return cfg.unit == 0 ? "grams" : cfg.unit == 1 ? "kg" : "% left";
       case 1: return "tap to zero"; case 2: return String(cfg.fullNet); case 3: return "on the web page"; case 4: return onOff(cfg.autoZero); } break;
@@ -626,7 +627,8 @@ float awPadBar(float tare) { return max(20.0f, min(100.0f, 0.5f * tare)); }
 
 static void awForceGo() { ReaderState* p = presentReader(); if (p && p->uid == aw.uid) { aw.force = true; autoWeighNow(*p); } }
 void autoWeighNow(ReaderState& p) {
-  const TagInfo& t = aw.t;
+  TagInfo t = aw.t;
+  if (t.smId >= 0 && t.smId == staleSpool) t.smId = -1;   // the tag's spool is gone from Spoolman: use the selected one
   int sid = t.smId >= 0 ? t.smId : (selSpool >= 0 && lastTagUid == aw.uid ? selSpool : -1);
   float tare = awTare();
   bool force = aw.force; aw.force = false;
@@ -738,6 +740,7 @@ static void activateItem(int g, int i) {
     case G_TAGS:
       if (i == 0) cfg.autoRead = !cfg.autoRead; if (i == 1) cfg.readReplace = !cfg.readReplace;
       if (i == 2) cfg.wWeight = !cfg.wWeight; if (i == 3) cfg.wSpool = !cfg.wSpool; if (i == 4) cfg.wTemps = !cfg.wTemps;
+      if (i == 8) { startCopy(); return; }
       if (i == 5) cfg.protect = !cfg.protect; if (i == 6) cfg.batch = !cfg.batch; if (i == 7) cfg.autoWeigh = !cfg.autoWeigh; saveCfg(); break;
     case G_SCALE:
       if (i == 0) { cfg.unit = (cfg.unit + 1) % 3; saveCfg(); }
@@ -952,6 +955,84 @@ void handleAdjust() {
   auto t = M5Dial.Touch.getDetail();
   if (M5Dial.BtnA.wasHold()) { *v = adjOrig; applyScreen(); applySound(); openGroup(curGroup, pickCursor); return; }
   if (M5Dial.BtnA.wasClicked() || t.wasReleased()) { saveCfg(); applyScreen(); applySound(); sndUi(3200, 30); openGroup(curGroup, pickCursor); }
+}
+
+// ---- copy a tag: read one tag (the original), then write the same spool details to each next tag put on the reader.
+// The screen says what it's doing; press (or tap) when done, turn the dial to read a different original.
+static int copyStage = 0;                   // 1 = waiting for the original, 2 = writing copies
+static TagInfo copySrc; static String copySrcUid, copyLastUid, copyMsg, copyProtUid; static int copyCount = 0;
+static uint32_t copyMsgCol = 0xFFFFFF, copyProtUntil = 0;
+static void copySay(const String& m, uint32_t col) { copyMsg = m; copyMsgCol = col; needDraw = true; }
+void startCopy() {
+  copyStage = 1; copyCount = 0; copySrcUid = ""; copyLastUid = ""; copySrc = TagInfo();
+  copySay("Put the tag to copy on the reader", 0xFFFFFF); ui = UI_COPY; lastInput = millis(); needDraw = true;
+  logLine("Copy mode: waiting for the original tag");
+}
+void copyOnTag(ReaderState& s) {
+  if (copyStage == 1) {
+    TagInfo t = readTag(*s.r);
+    if (!t.ok) { copySay("No spool details on that tag - try another", 0xFF5050); tagSnd(600, 150); return; }
+    copySrc = t; copySrcUid = s.uid; copyStage = 2; copyLastUid = "";
+    logLine("Copy: original " + s.uid + " " + t.mat + " " + t.brand + " #" + t.col + (t.smId >= 0 ? " spool #" + String(t.smId) : ""));
+    copySay("Got it. Take it off, put a new tag on", 0x40E060); tagSnd(2600, 60); return;
+  }
+  if (copyStage != 2) return;
+  if (s.uid == copySrcUid) { copySay("That's the original - use a new tag", 0xFFC040); tagSnd(900, 80); return; }
+  if (s.uid == copyLastUid) { copySay("Already copied - put the next tag on", 0xFFC040); return; }
+  TagInfo cur = readTag(*s.r);                // protect: a tag with other spool details needs a second placing
+  bool same = cur.ok && cur.mat == copySrc.mat && cur.col == copySrc.col && cur.brand == copySrc.brand && cur.smId == copySrc.smId;
+  if (cfg.protect && cur.ok && !same && !(copyProtUid == s.uid && millis() < copyProtUntil)) {
+    copyProtUid = s.uid; copyProtUntil = millis() + 15000;
+    copySay("Tag has other data - lift & place again to overwrite", 0xFFC040); tagSnd(900, 120); return;
+  }
+  if (!selectAgain(s)) { copySay("Tag moved - lift & place again", 0xFFC040); s.present = false; return; }
+  copySay("Writing...", 0x60C0FF); drawCopy();
+  String err;
+  if (writeTagData(*s.r, copySrc, copySrc.weightG, copySrc.smId, err)) {
+    copyCount++; copyLastUid = s.uid; copyProtUid = "";
+    logLine("Copy: written to " + s.uid + " (" + String(copyCount) + ")");
+    copySay("Copied! Put the next tag on", 0x40E060); tagSnd(3000, 80);
+  } else { copySay(err + " - lift & place again", 0xFF5050); tagSnd(600, 150); s.present = false; }
+}
+void drawCopy() {
+  canvas.fillSprite(TFT_BLACK); canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_ORANGE);
+  canvas.drawString(copyStage == 1 ? "COPY: 1. ORIGINAL" : "COPY: 2. NEW TAGS", 120, 34);
+  if (copyStage == 2) {                       // what is being copied
+    uint32_t rgb = copySrc.col.length() == 6 ? hexToRgb(copySrc.col) : 0x808080;
+    canvas.fillCircle(52, 76, 13, c565(rgb)); canvas.drawCircle(52, 76, 14, C_DIM);
+    canvas.setTextDatum(middle_left); canvas.setFont(&fonts::FreeSansBold9pt7b); canvas.setTextColor(TFT_WHITE);
+    canvas.drawString(copySrc.mat + " " + colorName(rgb), 74, 68);
+    canvas.setFont(&fonts::Font2); canvas.setTextColor(C_DIM);
+    String sub = copySrc.brand;
+    if (copySrc.weightG >= 0) sub += (sub.length() ? "  " : "") + String(copySrc.weightG) + " g";
+    if (copySrc.smId >= 0) sub += (sub.length() ? "  " : "") + String("#") + String(copySrc.smId);
+    canvas.drawString(sub, 74, 88); canvas.setTextDatum(middle_center);
+  } else {
+    canvas.drawCircle(120, 80, 22, C_DIM); canvas.drawCircle(120, 80, 14, C_DIM);   // a tag, waiting
+  }
+  canvas.setFont(&fonts::FreeSansBold12pt7b); canvas.setTextColor(TFT_WHITE);
+  canvas.drawString(copyStage == 2 ? String(copyCount) + (copyCount == 1 ? " copy" : " copies") : String("Waiting"), 120, 124);
+  canvas.setFont(&fonts::Font2); canvas.setTextColor(c565(copyMsgCol));
+  String m = copyMsg; int cut = m.length() > 26 ? m.lastIndexOf(' ', 26) : -1;
+  if (cut > 0) { canvas.drawString(m.substring(0, cut), 120, 154); canvas.drawString(m.substring(cut + 1), 120, 171); }
+  else canvas.drawString(m, 120, 160);
+  canvas.setTextColor(C_DIM);
+  canvas.drawString(copyStage == 2 ? "press: done  turn: new original" : "press: cancel", 120, 200);
+  canvas.pushSprite(0, 0);
+}
+void handleCopy() {
+  int d = encSteps();
+  if (d && copyStage == 2) { copyStage = 1; copySrcUid = ""; copySay("Put the tag to copy on the reader", 0xFFFFFF); sndUi(1800, 20);
+    for (auto& r : rd) { r.present = false; r.uid = ""; } }   // the tag already on the reader is read again as the original
+  auto t = M5Dial.Touch.getDetail();
+  if (t.wasPressed()) lastInput = millis();
+  if (M5Dial.BtnA.wasClicked() || M5Dial.BtnA.wasHold() || (t.wasReleased() && abs(t.x - 120) < 70 && t.y > 100 && t.y < 190)) {
+    if (copyCount) setStatus("Copied to " + String(copyCount) + (copyCount == 1 ? " tag" : " tags"), 0x40E060, 4000);
+    logLine("Copy mode: done, " + String(copyCount) + " copies");
+    copyStage = 0; ui = UI_HOME; needDraw = true; sndUi(2000, 40);
+    for (auto& r : rd) { r.present = false; r.uid = ""; }   // so the last tag on the reader is read normally
+  }
 }
 
 // ---- start-up: clear the scale, then zero it

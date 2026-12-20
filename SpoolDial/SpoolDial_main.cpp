@@ -242,6 +242,7 @@ void loop() {
     case UI_ADJUST: handleAdjust(); break;
     case UI_CONFIRM: handleConfirm(); break;
     case UI_ZERO: handleZero(); break;
+    case UI_COPY: handleCopy(); break;
     default: handleList(); break;
   }
   if (web) web->handleClient();
@@ -273,7 +274,7 @@ void loop() {
   static bool lastStatus = false, lastFlash = false, lastSeen = false, lastUp = false;
   uint32_t now = millis();
   bool busy = now - lastInput < 600;                      // never block the UI while the user is turning/tapping
-  if (ui == UI_HOME && !busy && now - lastPoll > 200) { lastPoll = now; pollReader(rd[which]); which ^= 1; }
+  if ((ui == UI_HOME || ui == UI_COPY) && !busy && now - lastPoll > 200) { lastPoll = now; pollReader(rd[which]); which ^= 1; }
   if (scaleBus != SB_NONE && !busy && now - lastScale > 400) {
     lastScale = now;
     bool ok = readScale(); exPortA();
@@ -327,6 +328,7 @@ void loop() {
       case UI_ADJUST: drawAdjust(); break;
       case UI_CONFIRM: drawConfirm(); break;
       case UI_ZERO: drawZero(); break;
+      case UI_COPY: drawCopy(); break;
       default: drawList(); break;
     }
   }

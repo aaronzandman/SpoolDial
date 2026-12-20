@@ -61,6 +61,7 @@ static void webDo() {
   if (a == "write") { writeNow(); sendMsg(statusText); }
   else if (a == "read") { readNow(); sendMsg(statusText); }
   else if (a == "zero") { zeroScale(); sendMsg("Scale zeroed"); }
+  else if (a == "copy") { startCopy(); sendMsg("Copy mode on the Dial: put the tag to copy on the reader"); }
   else if (a == "cal") {
     float k = web->arg("g").toFloat();
     if (k <= 0 || gramsRaw <= 1) { sendMsg("Put the known weight on first, then enter it", true); return; }

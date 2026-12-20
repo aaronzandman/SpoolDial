@@ -285,7 +285,9 @@ void pollReader(ReaderState& s) {
   }
   s.present = true; s.misses = 0; s.uid = uidStr(s.r->uid); needDraw = true;
   lastActivity = millis();
-  if (batch) {
+  if (ui == UI_COPY) {
+    copyOnTag(s);
+  } else if (batch) {
     doWrite(s);
   } else if (cfg.autoRead) {
     TagInfo t = readTag(*s.r);

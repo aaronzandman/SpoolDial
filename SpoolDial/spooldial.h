@@ -67,7 +67,7 @@ struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -
                   std::vector<std::pair<int, float>> failed; int done = 0; bool unreachable = false; };
 struct GhVal { int key; String val; };
 enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_SETGRP, UI_TEXT, UI_SCAN, UI_AP,
-              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO, UI_NEWSPOOL, UI_NEWREVIEW };
+              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO, UI_NEWSPOOL, UI_NEWREVIEW, UI_COPY };
 static const uint16_t WIFI_YELLOW = 0xFE60;
 enum ItemKind { K_TOGGLE, K_NUM, K_ACTION, K_INFO, K_CHOICE };
 struct Item { const char* name; ItemKind kind; };
@@ -296,6 +296,7 @@ void handleList();
 void handleText();
 void handleAdjust();
 extern uint32_t zeroAskUntil;
+void drawCopy(); void handleCopy(); void startCopy(); void copyOnTag(ReaderState& s);   // copy one tag to the next ones
 void drawZero();
 void handleZero();
 void handleConfirm();
