@@ -10,6 +10,7 @@ All STL files are in [`v20/stl/`](v20/stl/), or download them in one go:
 **Print every part with supports OFF in your slicer.** Wherever a part needs support, the model already
 has thin tear-away fins built in. Slicer supports would fill the cable chases and the screw seats.
 Once a part is printed, snap the fins off with your fingers or pliers and clean up any nubs with a knife.
+The one exception is `v20_platform_cradle_clamp_no_supports`, which is for slicer supports (see below).
 
 All parts are already in their print orientation: import them and print as they lie.
 
@@ -32,6 +33,13 @@ Prices are Mouser US list prices for one unit (December 2026). They change, and 
 |---|---|---|
 | 5 | M3 x 8 socket head cap screw | 4 from below: load cell to the tray, into the included nuts. 1 from the top: cradle to the load cell's centre standoff |
 | 4 | M3 x 8 or M3 x 10 button head screw | Housing cover |
+
+With the clamp-on cradle (below), the cradle screw is not used. Add instead:
+
+| Qty | Part | Where |
+|---|---|---|
+| 4 | M3 x 16 socket head cap screw | Through the clamp's sides, tips into the load cell cap's side windows |
+| 4 | M3 hex nut (5.5 mm) | In the clamp's nut slots, one per side screw |
 
 With the optional spacers: scale spacer 2 / 4 mm needs M3 x 10 / M3 x 12 for the 4 load-cell screws;
 cradle spacer 3 / 5 mm needs M3 x 10 / M3 x 12 for the cradle screw. A small assortment box of M3
@@ -60,6 +68,9 @@ the cradle and the body if you like the two-tone look.
 | `v20_scale_spacer_2mm` / `_4mm` | Optional, under the load cell | PETG |
 | `v20_cradle_spacer_3mm` / `_5mm` | Optional, between the load cell and the cradle | PETG |
 | `v20_cradle_solid_zone_modifier` | Slicer modifier, not printed on its own | |
+| `v20_platform_cradle_clamp` | Option: cradle with a built-in side clamp for the load cell (replaces `v20_platform_cradle`) | PETG. Tear-away fins built in, supports OFF. Use `v20_cradle_clamp_solid_zone_modifier` at **100% infill** |
+| `v20_platform_cradle_clamp_no_supports` | The same cradle without the fins | PETG. Supports **ON** (everywhere, not build plate only); block them from the 4 nut slots and the side screw holes. Same modifier |
+| `v20_cradle_clamp_solid_zone_modifier` | Slicer modifier for either clamp cradle, not printed on its own | |
 
 Suggested settings: 0.2 mm layers, 4 walls, 15% gyroid infill, PETG 235-245 °C / bed 75-80 °C.
 No brim needed except on the cradle if your bed is not holding well.
@@ -75,6 +86,20 @@ No brim needed except on the cradle if your bed is not holding well.
 - Tray lid to the load cell: 3 mm all round.
 
 ![side profile](v20/images/v20_side_profile.png)
+
+## Clamp-on cradle (option)
+`v20_platform_cradle_clamp` is the v20 cradle with a clamp underneath that grips the Mini Scales cap from
+the sides, in place of the single screw into the load cell's centre standoff. Four M3 x 16 screws go
+through the clamp walls with their nuts held in slots, and the screw tips sit in the cap's side windows.
+There's a relief over the load-cell beam at the Grove end.
+
+- Prints in one piece with the clamp's skirt on the bed; the cradle is 9 mm off the bed (115.5 mm tall).
+- The cradle sits 4.5 mm higher on the scale than the standard cradle. Don't use the cradle spacers.
+- Clearances: clamp to the tray lid 2.0 mm, to the scale's base 2.4 mm, to the load-cell beam 4.0 mm.
+- Fit the 4 nuts in their slots, set the cradle on the load cell, then tighten the 4 side screws evenly
+  until they're snug in the windows. Don't overtighten: they only locate the cap.
+
+![clamp-on cradle](v20/images/v20_platform_cradle_clamp.png)
 
 ## License
 The 3D models and images are licensed under
