@@ -408,7 +408,7 @@ static void runJob(const SmJob& j, SmResult& r) {
       }
       r.ok = code == 200; if (!r.ok) r.err = netErr(code, "archive");
       return;
-    case J_LABEL: {                                         // mode 1 = needs a label, 0 = label printed
+    case J_LABEL: {                                         // mode 1 = needs a label, 2 = print it now (SpoolScan), 0 = label printed
       if (!smEnsureLabelField()) { r.err = "Spoolman: can't add the label field"; return; }
       JsonDocument q; q["extra"][LABEL_FIELD] = j.mode ? "true" : "false"; String b; serializeJson(q, b);
       code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
@@ -600,7 +600,8 @@ void smPoll() {                   // main loop: pick up a finished job
       break;
     case J_SETTAG: break;
     case J_SETLOC: setStatus("Spool #" + String(r.id) + " -> " + r.location, 0x40E060); break;
-    case J_LABEL: if (r.id == selSpool) smNeedsLabel = r.mode == 1; setStatus(r.mode ? "Spool #" + String(r.id) + " needs a label" : "Label done for #" + String(r.id), 0x40E060); break;
+    case J_LABEL: if (r.id == selSpool) smNeedsLabel = r.mode != 0;
+      setStatus(r.mode == 2 ? "Label #" + String(r.id) + " sent to SpoolScan" : r.mode ? "Spool #" + String(r.id) + " needs a label" : "Label done for #" + String(r.id), 0x40E060); break;
     case J_ARCHIVE: setStatus("Spool #" + String(r.id) + " archived, tag free", 0x40E060); if (selSpool == r.id) { selSpool = -1; smTare = 0; dirty = true; lastChange = millis(); } break;
     case J_LISTS:
       smVendorName = r.vNames; smVendorTare = r.vTares;

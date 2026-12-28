@@ -58,8 +58,12 @@ static void rowGeom(int i, int& x, int& y, int& w, int& h) {
   if (nRows() == 4) { x = 26; w = 188; h = 31; y = 56 + i * 34; }
   else { x = 28; w = 184; h = 38; y = 60 + i * 43; }
 }
-static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = NEW (spool), 1 = WRITE
-  y = nRows() == 4 ? 194 : 192; h = 28; w = 62; x = k == 0 ? 56 : 122;
+static int nBtn() { return smOn ? 3 : 2; }                      // NEW, WRITE, and LABEL when Spoolman is on
+static int batchIdx() { return nRows() + nBtn(); }               // the BATCH button at the top
+static void btnGeom(int k, int& x, int& y, int& w, int& h) {     // k 0 = NEW (spool), 1 = WRITE, 2 = LABEL
+  y = nRows() == 4 ? 194 : 192; h = 28;
+  if (nBtn() == 3) { w = 40; x = 56 + k * 44; }                  // three narrower buttons inside the round screen
+  else { w = 62; x = k == 0 ? 56 : 122; }
 }
 // Wi-Fi symbol: green = connected, yellow = connecting / trying a network, red = problem
 static uint32_t wifiDownSince = 0;
@@ -102,7 +106,7 @@ void drawHome() {
   canvas.setTextDatum(middle_center);
   ReaderState* p = presentReader();
   {                                                      // BATCH button (top)
-    bool hi = homeCur == nRows() + 2;
+    bool hi = homeCur == batchIdx();
     canvas.fillRoundRect(120 - 42, 12, 84, 22, 11, batch ? TFT_ORANGE : (hi ? C_HI : C_ROW));
     if (hi) canvas.drawRoundRect(120 - 43, 11, 86, 24, 12, TFT_WHITE);
     canvas.setFont(&fonts::Font2);
@@ -153,14 +157,15 @@ void drawHome() {
       canvas.drawString(v, x + w - 12, y + h / 2 + 1);
     }
   }
-  for (int k = 0; k < 2; k++) {
+  static const char* BTN[3] = { "NEW", "WRITE", "LABEL" };
+  for (int k = 0; k < nBtn(); k++) {
     int x, y, w, h; btnGeom(k, x, y, w, h);
     bool hi = (homeCur == nRows() + k);
     canvas.fillRoundRect(x, y, w, h, h / 2, hi ? (k ? 0x2589 : C_HI) : C_ROW);
     if (hi) canvas.drawRoundRect(x - 1, y - 1, w + 2, h + 2, h / 2 + 1, TFT_WHITE);
-    canvas.setTextDatum(middle_center); canvas.setFont(&fonts::FreeSansBold9pt7b);
+    canvas.setTextDatum(middle_center); if (nBtn() == 3) canvas.setFont(&fonts::Font2); else canvas.setFont(&fonts::FreeSansBold9pt7b);
     canvas.setTextColor(hi ? TFT_WHITE : C_DIM);
-    canvas.drawString(k ? "WRITE" : "NEW", x + w / 2, y + h / 2 + 1);
+    canvas.drawString(BTN[k], x + w / 2, y + h / 2 + 1);
   }
   if (millis() < flashUntil) for (int k = 0; k < 3; k++) canvas.drawCircle(120, 120, 118 - k, c565(flashColor));
   canvas.pushSprite(0, 0);
@@ -170,9 +175,9 @@ static int homeHit(int tx, int ty) {
     int x, y, w, h; rowGeom(i, x, y, w, h);
     if (tx >= x - 6 && tx <= x + w + 6 && ty >= y - 2 && ty <= y + h + 2) return i;
   }
-  for (int k = 0; k < 2; k++) {
+  for (int k = 0; k < nBtn(); k++) {
     int x, y, w, h; btnGeom(k, x, y, w, h);
-    if (tx >= x - 4 && tx <= x + w + 4 && ty >= y - 3 && ty <= y + h + 10) return nRows() + k;
+    if (tx >= x - 2 && tx <= x + w + 4 && ty >= y - 3 && ty <= y + h + 10) return nRows() + k;
   }
   return -1;
 }
@@ -871,7 +876,7 @@ static int encSteps(bool accel = false) {
 }
 
 void handleHome() {
-  int n = nRows() + 3;                     // rows, READ, WRITE, BATCH
+  int n = batchIdx() + 1;                  // rows, NEW, WRITE, (LABEL), BATCH
   if (homeCur >= n) homeCur = 0;
   int d = encSteps();
   if (d) homeCur = ((homeCur + d) % n + n) % n;
@@ -890,18 +895,22 @@ void handleHome() {
     }
     if (!(t.wasReleased() && !touchLong)) return;
     if (touchY >= 36 && touchY < 54) { if (scaleBus != SB_NONE) { zeroScale(); setStatus("Scale zeroed", 0xFFFFFF, 1500); sndUi(2000, 50); } return; }
-    int i = touchY < 36 ? nRows() + 2 : homeHit(touchX, touchY);
+    int i = touchY < 36 ? batchIdx() : homeHit(touchX, touchY);
     if (i < 0) return;
     if (i != homeCur) { homeCur = i; sndUi(5000, 10); needDraw = true; return; }   // first tap highlights
   }
 activate:
-  if (homeCur == nRows() + 2) {
+  if (homeCur == batchIdx()) {
     cfg.batch = !cfg.batch; saveCfg(); needDraw = true;
     setStatus(batch ? "Batch ON: new tags are written" : "Batch OFF", batch ? 0xFFA040 : 0xFFFFFF);
     sndUi(batch ? 3000 : 1500, 120);
   }
   else if (homeCur == nRows()) newSpool();
   else if (homeCur == nRows() + 1) writeNow();
+  else if (nBtn() == 3 && homeCur == nRows() + 2) {               // LABEL: SpoolScan prints the spool's label
+    if (selSpool < 0) { setStatus("Pick a spool first", 0xFFC040); sndUi(800, 120); }
+    else if (smQueue(J_LABEL, selSpool, "", 2)) { setStatus("Asking for label #" + String(selSpool) + "...", 0x60C0FF); sndUi(2600, 60); }
+  }
   else if (homeCur == 0) openPicker(UI_PICK_MAT);
   else if (homeCur == 1) openPicker(UI_PICK_BRAND);
   else if (homeCur == 2) openPicker(UI_PICK_COLOR);
