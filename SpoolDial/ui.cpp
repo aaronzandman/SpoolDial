@@ -253,7 +253,7 @@ static TextTarget textTarget = T_PASS;
 static String textBuf;
 static const char* TXT_SYMS = ".-_:/@!#$%&*+=?";
 
-static const char* SPOOL_ACTS[SA_COUNT] = { "Type a spool #", "Recent spools", "Matching spools", "Re-weigh now",
+static const char* SPOOL_ACTS[SA_COUNT] = { "Type a spool #", "Recent spools", "Matching spools", "Re-weigh now", "Empty spool",
                                             "Set location", "Archive spool", "New spool", "Label", "Unlink" };
 static std::vector<int> listIds; static std::vector<String> listLabels;   // spool picker
 static int adjOrig = 0;
@@ -270,9 +270,52 @@ static int listCount() {
     case UI_LOCLIST: return max(1, (int)cfg.locations.size());
     case UI_NEWSPOOL: return nRecent + 1 + (reuseTagIdx() >= 0 ? 1 : 0);
     case UI_NEWREVIEW: return 5;
+    case UI_EMPTY: return 6;
     case UI_TEXT: return textTarget == T_SPOOL ? 2 + 10 : 3 + 26 + 26 + 10 + (int)strlen(TXT_SYMS);
     default: return 1;
   }
+}
+// ---- Empty spool: weigh it, then save the brand's empty weight, archive the spool and/or erase its tag
+static bool emSave = true, emArch = true, emErase = false;
+static String emSummary() {
+  String s;
+  if (emSave) s += "weight";
+  if (emArch && selSpool >= 0) s += String(s.length() ? ", " : "") + "archive";
+  if (emErase) s += String(s.length() ? ", " : "") + "erase tag";
+  return s.length() ? s : String("nothing ticked");
+}
+static void goHome();
+static void emptyChoose(int i) {
+  switch (i) {
+    case 0: needDraw = true; return;
+    case 1: emSave = !emSave; break;
+    case 2: if (selSpool < 0 || !smOn) { setStatus(smOn ? "No spool linked" : "Spoolman is off", 0xFFC040); return; } emArch = !emArch; break;
+    case 3: emErase = !emErase; break;
+    case 4: {
+      bool arch = emArch && selSpool >= 0 && smOn;
+      if (!emSave && !arch && !emErase) { setStatus("Tick something first", 0xFFC040); sndUi(800, 120); return; }
+      bool weighed = scaleBus != SB_NONE && scaleOk && grams >= 5;
+      if ((emSave || arch) && !weighed) { setStatus("Put the empty spool on the scale", 0xFFC040); sndUi(800, 150); return; }
+      if (emErase) {
+        ReaderState* p = presentReader();
+        if (!p) { setStatus("Put the tag on the reader", 0xFFC040); sndUi(800, 150); return; }
+        String err;
+        if (!eraseTag(*p, err)) { setStatus(err, 0xFF5050); flash(0xFF3030); tagSnd(500, 300); return; }
+        logLine("Tag " + p->uid + " erased");
+      }
+      int g = (int)roundf(grams);
+      if (emSave && weighed && selBrandName.length() && !selBrandName.equalsIgnoreCase("Generic")) setTare(selBrand, g);
+      int mode = (emSave ? 1 : 0) | (arch ? 2 : 0) | (emErase ? 4 : 0);
+      bool toSm = smOn && ((emSave && weighed) || selSpool >= 0);
+      goHome();
+      if (toSm && smQueue(J_EMPTY, selSpool, "", mode)) setStatus("Saving...", 0x60C0FF);
+      else setStatus(emErase && !emSave && !arch ? String("Tag erased") : String(g) + " g saved for " + selBrandName, 0x40E060);
+      sndUi(2600, 80);
+      return;
+    }
+    default: goHome(); return;
+  }
+  sndUi(3200, 30); needDraw = true;
 }
 static String tokenName(int i) {
   if (textTarget == T_SPOOL) return i == 0 ? String("OK") : i == 1 ? String("DEL") : String((char)('0' + i - 2));
@@ -295,6 +338,15 @@ static String listName(int i) {
       if (i < nRecent) return recentTags[i].mat + " " + colorName(strtoul(recentTags[i].col.c_str(), nullptr, 16));
       return "Current selection";
     case UI_NEWREVIEW: { static const char* R[] = { "Type", "Brand", "Colour", "Create spool", "Cancel" }; return R[i]; }
+    case UI_EMPTY:
+      switch (i) {
+        case 0: return "Empty weight";
+        case 1: return "Save as " + selBrandName + " empty";
+        case 2: return selSpool >= 0 ? "Archive spool #" + String(selSpool) : String("Archive spool");
+        case 3: return "Erase the tag";
+        case 4: return "Do it";
+        default: return "Cancel";
+      }
     default: return "";
   }
 }
@@ -302,6 +354,16 @@ static String listSub(int i) {
   if (ui == UI_SETGRP && i < G_COUNTS[curGroup]) return itemValue(curGroup, i);
   if (ui == UI_PICK_MAT && MATERIALS[i].tmin > 0) return String(MATERIALS[i].tmin) + "-" + String(MATERIALS[i].tmax) + " C";
   if (ui == UI_SPOOLMENU && i == SA_REWEIGH) return fmtWeight();
+  if (ui == UI_SPOOLMENU && i == SA_EMPTY) return "weigh it: brand weight, archive";
+  if (ui == UI_EMPTY) {
+    switch (i) {
+      case 0: return (scaleBus != SB_NONE && scaleOk && grams >= 5) ? String((int)roundf(grams)) + " g on the scale" : String("put the empty spool on");
+      case 1: { float t = tareForName(selBrandName); return String(emSave ? "Yes" : "No") + (t > 0 ? "  (now " + String((int)roundf(t)) + " g)" : String("")); }
+      case 2: return selSpool < 0 ? String("no spool linked") : String(emArch ? "Yes" : "No");
+      case 3: return emErase ? String("Yes - tag on the reader") : String("No - reusable tags only");
+      case 4: return emSummary();
+    }
+  }
   if (ui == UI_SPOOLMENU && i == SA_LABEL) return selSpool < 0 ? String("") : smNeedsLabel ? String("needed - tap when printed") : String("printed - tap to flag");
   if (ui == UI_NEWSPOOL) {
     int rt = reuseTagIdx();
@@ -337,6 +399,7 @@ static String listTitle() {
     case UI_SPOOLMENU: return selSpool >= 0 ? "<  SPOOL #" + String(selSpool) : String("<  SPOOL");
     case UI_SPOOLLIST: return "<  PICK A SPOOL"; case UI_LOCLIST: return "<  LOCATION";
     case UI_NEWSPOOL: return "<  NEW SPOOL FROM"; case UI_NEWREVIEW: return reuseOld >= 0 ? "<  REUSE TAG" : "<  NEW SPOOL";
+    case UI_EMPTY: return "<  EMPTY SPOOL";
     default: return "";
   }
 }
@@ -568,6 +631,7 @@ static void backFromList() {
       else openGroup(G_WIFI, textTarget == T_PASS ? 1 : 0);
       break;
     case UI_SPOOLLIST: case UI_LOCLIST: openList(UI_SPOOLMENU, 0); break;
+    case UI_EMPTY: openList(UI_SPOOLMENU, SA_EMPTY); break;
     case UI_PICK_MAT: case UI_PICK_BRAND: pickDone(); break;
     case UI_NEWREVIEW: reuseOld = -1; reuseOldArchived = false; if (nRecent) openList(UI_NEWSPOOL, 0); else goHome(); break;
     default: goHome();
@@ -784,6 +848,9 @@ static void spoolAction(int a) {
       if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
       if (scaleBus == SB_NONE || !scaleOk) { setStatus("No scale reading", 0xFFC040); goHome(); return; }
       smQueue(J_MEASURE, selSpool); goHome(); return;
+    case SA_EMPTY:
+      if (scaleBus == SB_NONE) { setStatus("No scale", 0xFFC040); goHome(); return; }
+      emSave = true; emArch = selSpool >= 0 && smOn; emErase = false; openList(UI_EMPTY, 0); return;
     case SA_LOCATION:
       if (selSpool < 0) { setStatus("Link a spool first", 0xFFC040); goHome(); return; }
       openList(UI_LOCLIST, 0); return;
@@ -834,6 +901,7 @@ static void chooseList() {
       else openText(T_SSID, "");
       return;
     case UI_SPOOLMENU: spoolAction(i); return;
+    case UI_EMPTY: emptyChoose(i); return;
     case UI_SPOOLLIST:
       if (!listIds.empty()) { selSpool = listIds[i]; smTare = 0; dirty = true; lastChange = millis(); smQueue(J_FETCH, selSpool); }
       goHome(); return;

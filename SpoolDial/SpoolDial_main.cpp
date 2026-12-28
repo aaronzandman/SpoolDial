@@ -22,7 +22,7 @@
 // Reading: put a tagged spool on a reader and its material/colour/brand are loaded
 // so you can check or change them, then press to (re)write.
 
-#define FW_VERSION "1.9.18"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
+#define FW_VERSION "1.9.19"      // 1.x = beta; 2.0.0 = first release candidate; "2.1.0-beta.1" etc = betas after that
 #define UPDATE_REPO "aaronzandman/SpoolDial"     // GitHub repo whose releases carry SpoolDial.bin
 #include "spooldial.h"
 extern const char kFwVersion[] = FW_VERSION;      // for the other .cpp files (see spooldial.h)
@@ -159,7 +159,13 @@ void setup() {
   M5Dial.BtnA.setHoldThresh(1000);
   Serial.begin(115200);
   prefs.begin("spooldial", false);
-  logLine("SpoolDial v" FW_VERSION " starting (reset reason " + String((int)esp_reset_reason()) + ")");
+  {
+    String note = prefs.getString("bootNote", "");   // why SpoolDial restarted itself, if it did
+    if (note.length()) prefs.remove("bootNote");
+    int rr = (int)esp_reset_reason();
+    logLine("SpoolDial v" FW_VERSION " starting (reset reason " + String(rr) + (note.length() ? ", " + note : rr == ESP_RST_PANIC ? ", after a crash" : String("")) + ")");
+    if (prefs.getUChar("updRetry", 0)) { prefs.remove("updRetry"); updRetryBoot = true; }
+  }
   loadCfg();
   loadSel();
   loadNet();
@@ -248,6 +254,19 @@ void loop() {
   if (web) web->handleClient();
   if (webRestart) { delay(300); doRestart(); }
   if (webFactory) { delay(300); doFactory(); }
+  {
+    uint32_t now = millis();
+    static uint32_t lastMem = 0;                         // memory every hour, to spot leaks over a long run
+    if (now - lastMem >= 3600000UL) { lastMem = now; logLine("Memory " + String(ESP.getFreeHeap() / 1024) + "k free, largest block " + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024) + "k"); }
+    static bool retryQueued = false;                     // the check that failed before the restart (once: updRetryBoot stays set)
+    if (updRetryBoot && !retryQueued && wifiUp() && now > 15000 && updQueue(true)) retryQueued = true;
+    // planned restart: after 12 h running, at the first 30 quiet minutes, with nothing waiting to upload
+    if (now > 12UL * 3600UL * 1000UL && now - lastActivity > 30UL * 60UL * 1000UL && ui == UI_HOME && offQ.empty() && !smBusy() && !resReady) {
+      logLine("Planned restart after " + String(now / 3600000UL) + " h running");
+      prefs.putString("bootNote", "planned restart after " + String(now / 3600000UL) + " h");
+      doRestart();
+    }
+  }
   static uint32_t nextUpd = 60000;                       // first check a minute after start, then daily
   if (cfg.autoUpdate && wifiUp() && (int32_t)(millis() - nextUpd) > 0) { if (updQueue(false)) nextUpd = millis() + 24UL * 3600UL * 1000UL; }
   if (usingDefaultWifi && wifiUp()) { usingDefaultWifi = false; prefs.putString("ssid", wifiSsid); prefs.putString("pass", wifiPass); }
@@ -279,7 +298,7 @@ void loop() {
     lastScale = now;
     bool ok = readScale(); exPortA();
     int g = (int)roundf(grams);
-    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME || ui == UI_ZERO || ui == UI_PICK_BRAND) needDraw = true;
+    if (ok != scaleOk || g != lastG) { scaleOk = ok; if (abs(g - lastG) > 20) lastActivity = now; lastG = g; if (ui == UI_HOME || ui == UI_ZERO || ui == UI_PICK_BRAND || ui == UI_EMPTY) needDraw = true;
       if (ui == UI_HOME && abs(g - stableRef) > 5 && millis() < statusUntil && !jobPending) statusUntil = 0; }   // weight moving: show it live, not an old message
     if (!ok || abs(g - stableRef) > 2) { stableRef = g; stableSince = now; }
   }

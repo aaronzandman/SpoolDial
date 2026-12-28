@@ -45,6 +45,7 @@ String colorName(uint32_t rgb) {
   else if (hue < 290) k = "purple";
   else k = "pink";
   if ((k == "orange" || k == "yellow") && l > 0.72 && sat < 0.6) k = "beige";
+  if ((k == "orange" || k == "yellow") && l > 0.85) return "Cream";      // very pale warm tones read as cream, not light orange
   if (k == "red" && l > 0.65) k = "pink";
   String cap = k; cap.setCharAt(0, toupper(cap[0]));
   if (k == "brown" || k == "beige") return cap;

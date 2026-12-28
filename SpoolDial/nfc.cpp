@@ -258,6 +258,20 @@ void doWrite(ReaderState& s) {
   }
 }
 
+bool eraseTag(ReaderState& s, String& err) {   // empty NDEF message on page 4: readers see a blank, reusable tag
+  if (!selectAgain(s)) { err = "No tag on the reader"; return false; }
+  Rc522& r = *s.r;
+  if (!isNtag(r)) { err = "Not an NTAG tag"; return false; }
+  int cap = ccBytes(r);
+  if (cap <= 0) { err = cap < 0 ? "Read failed - hold still" : "Tag not NDEF formatted"; return false; }
+  uint8_t blank[8] = { 0x03, 0x00, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x00 };
+  for (int p = 0; p < 2; p++)
+    if (r.MIFARE_Ultralight_Write(4 + p, blank + p * 4, 4) != Rc522::STATUS_OK) { err = "Erase failed - hold still or the tag is locked"; return false; }
+  uint8_t back[16];
+  if (!readPages(r, 4, back, 16) || back[0] != 0x03 || back[1] != 0x00) { err = "Erase didn't verify"; return false; }
+  return true;
+}
+
 bool selectAgain(ReaderState& s) {   // wake a halted tag and select it
   byte atqa[2]; byte sz = 2;
   uint8_t st = s.r->PICC_WakeupA(atqa, &sz);

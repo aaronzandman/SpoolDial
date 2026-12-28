@@ -57,7 +57,7 @@ enum ScaleBus { SB_NONE, SB_A, SB_B12, SB_B21 };
 struct TagInfo { bool ok; String mat, col, brand; String uid; String err; int weightG = -1; int smId = -1; int tmin = 0, tmax = 0; bool readOnly = false; String note; };
 struct ReaderState { Rc522* r; bool present; String uid; int misses; bool enabled; };
 enum JobType { J_NONE, J_FETCH, J_MEASURE, J_CREATE, J_PING, J_UPDCHECK, J_LIST, J_FINDTAG, J_SETTAG,
-               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH, J_INSTALL, J_LABEL };
+               J_SETLOC, J_ARCHIVE, J_LISTS, J_FLUSH, J_INSTALL, J_LABEL, J_EMPTY };
 struct SmJob { JobType type = J_NONE; int id = -1; float gross = 0; float tare = 0; String mat, brand, col, colName, str;
                int mode = 0; std::vector<std::pair<int, float>> pend; };
 struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -1; String mat, brand, col, location, fname; bool archived = false, needsLabel = false;
@@ -67,14 +67,14 @@ struct SmResult { JobType type = J_NONE; bool ok = false; String err; int id = -
                   std::vector<std::pair<int, float>> failed; int done = 0; bool unreachable = false; };
 struct GhVal { int key; String val; };
 enum UiMode { UI_HOME, UI_PICK_MAT, UI_PICK_BRAND, UI_PICK_COLOR, UI_SETTINGS, UI_SETGRP, UI_TEXT, UI_SCAN, UI_AP,
-              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO, UI_NEWSPOOL, UI_NEWREVIEW, UI_COPY };
+              UI_ADJUST, UI_SPOOLMENU, UI_SPOOLLIST, UI_LOCLIST, UI_CONFIRM, UI_UPDATING, UI_ZERO, UI_NEWSPOOL, UI_NEWREVIEW, UI_COPY, UI_EMPTY };
 static const uint16_t WIFI_YELLOW = 0xFE60;
 enum ItemKind { K_TOGGLE, K_NUM, K_ACTION, K_INFO, K_CHOICE };
 struct Item { const char* name; ItemKind kind; };
 enum Group { G_WIFI, G_SPOOLMAN, G_SCREEN, G_SOUND, G_TAGS, G_SCALE, G_UPDATES, G_DEVICE, G_COUNT };
 static const int MAX_SCAN = 15;
 enum TextTarget { T_PASS, T_SMURL, T_SSID, T_SPOOL, T_NAME };
-enum SpoolAct { SA_NUMBER, SA_RECENT, SA_MATCH, SA_REWEIGH, SA_LOCATION, SA_ARCHIVE, SA_NEW, SA_LABEL, SA_UNLINK, SA_COUNT };
+enum SpoolAct { SA_NUMBER, SA_RECENT, SA_MATCH, SA_REWEIGH, SA_EMPTY, SA_LOCATION, SA_ARCHIVE, SA_NEW, SA_LABEL, SA_UNLINK, SA_COUNT };
 struct AutoWeigh { bool armed = false; String uid; TagInfo t; uint32_t at = 0; bool force = false; int prev = -1; };
 
 // Version strings for files other than SpoolDial_main.cpp
@@ -186,6 +186,7 @@ void rememberTag(const TagInfo& t);
 extern bool lastWriteOk;
 void doWrite(ReaderState& s);
 bool selectAgain(ReaderState& s);
+bool eraseTag(ReaderState& s, String& err);   // blank the tag (empty NDEF message) so it can be reused
 void pollReader(ReaderState& s);
 ReaderState* presentReader();
 int reuseTagIdx();
@@ -210,6 +211,7 @@ extern bool smReachable;
 extern bool usingDefaultWifi;
 void loadNet();
 bool wifiUp();
+extern bool updRetryBoot;
 extern bool wifiTrying;
 extern String netNote;
 extern String trySsid;

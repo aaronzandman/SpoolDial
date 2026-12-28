@@ -1,3 +1,4 @@
+#include <algorithm>
 #define SPOOLDIAL_CA_BUNDLE_HERE
 #include "spooldial.h"
 #include "ca_bundle.h"
@@ -408,6 +409,29 @@ static void runJob(const SmJob& j, SmResult& r) {
       }
       r.ok = code == 200; if (!r.ok) r.err = netErr(code, "archive");
       return;
+    case J_EMPTY: {                                         // empty spool weighed: mode 1 = save for the brand, 2 = archive, 4 = tag erased
+      r.mode = j.mode; r.tare = j.gross; r.brand = j.brand;
+      if ((j.mode & 1) && j.brand.length() && !j.brand.equalsIgnoreCase("Generic")) {
+        code = smHttp("GET", "/vendor?name=" + urlEnc(j.brand), "", d);
+        int vid = -1;
+        if (code == 200) for (JsonObject v : d.as<JsonArray>()) if (String((const char*)(v["name"] | "")).equalsIgnoreCase(j.brand)) { vid = v["id"] | -1; break; }
+        if (vid >= 0) {
+          JsonDocument q; q["empty_spool_weight"] = roundf(j.gross); String b; serializeJson(q, b);
+          code = smHttp("PATCH", "/vendor/" + String(vid), b, d);
+          if (code != 200) { r.err = netErr(code, "brand weight"); r.unreachable = code < 0; return; }
+        }
+      }
+      if (j.id >= 0) {
+        JsonDocument q;
+        if (j.mode & 3) q["spool_weight"] = roundf(j.gross);    // weighed (erase alone needs no weight)
+        if (j.mode & 2) q["archived"] = true;
+        if ((j.mode & 6) && cfg.smTagField && smEnsureTagField()) q["extra"][TAG_FIELD] = "\"\"";
+        String b; serializeJson(q, b);
+        code = smHttp("PATCH", "/spool/" + String(j.id), b, d);
+        if (code != 200) { r.err = netErr(code, "spool"); r.unreachable = code < 0; return; }
+      }
+      r.ok = true; return;
+    }
     case J_LABEL: {                                         // mode 1 = needs a label, 2 = print it now (SpoolScan), 0 = label printed
       if (!smEnsureLabelField()) { r.err = "Spoolman: can't add the label field"; return; }
       JsonDocument q; q["extra"][LABEL_FIELD] = j.mode ? "true" : "false"; String b; serializeJson(q, b);
@@ -485,6 +509,7 @@ bool updQueue(bool forced, bool channelSwitch) {   // the worker task does the n
 }
 
 float smInitial = 0; float smRemaining = -1;    // linked spool's full net weight / remaining (from Spoolman)
+bool updRetryBoot = false;              // this start is the retry after an update check error -1
 bool smNeedsLabel = false;               // linked spool still needs a printed label
 
 // The colour word in a Spoolman filament name ("Matte Black", "Dark Grey PETG"), as a swatch name, so the screen says what
@@ -492,7 +517,7 @@ bool smNeedsLabel = false;               // linked spool still needs a printed l
 String smColName; uint32_t smColRgb = 0;
 int staleSpool = -1;
 static int tagPrevSel = -1;                           // the selection a tag's spool id replaced
-static String colourWordOf(String n) {               // "" when there's none, or several colours (dual / mixed names)
+static String colourWordOf(String n) {               // the colour words in the spool's name: "Red", or "Red Purple" for a dual colour
   n.toLowerCase(); n.replace("grey", "gray"); n = " " + n + " ";
   for (char& c : n) if (!isalnum((unsigned char)c)) c = ' ';
   static const char* const extra[] = {"Dark gray", "Silver", "Gold", "Beige", "Skin", "Copper", "Bronze", "Transparent",
@@ -501,13 +526,17 @@ static String colourWordOf(String n) {               // "" when there's none, or
   auto tryName = [&](const String& name) { String w = name; w.toLowerCase(); if (n.indexOf(" " + w + " ") >= 0) hits.push_back(name); };
   for (int i = 0; i < N_BUILTIN_SW; i++) tryName(BUILTIN_SW[i].name);
   for (auto e : extra) tryName(e);
-  String best; int distinct = 0;                      // drop a hit that's part of a longer one ("green" in "dark green")
+  std::vector<std::pair<int, String>> keep;           // drop a hit that's part of a longer one ("green" in "dark green")
   for (auto& h : hits) {
     String hl = h; hl.toLowerCase(); bool inner = false;
     for (auto& o : hits) { String ol = o; ol.toLowerCase(); if (ol != hl && ol.indexOf(hl) >= 0) inner = true; }
-    if (!inner) { distinct++; if (h.length() > best.length()) best = h; }
+    if (!inner) keep.push_back({ n.indexOf(" " + hl + " "), h });
   }
-  return distinct == 1 ? best : String("");
+  if (keep.empty() || keep.size() > 3) return "";
+  std::sort(keep.begin(), keep.end(), [](const std::pair<int, String>& a, const std::pair<int, String>& b) { return a.first < b.first; });
+  String out;                                         // in the order the name gives them, e.g. "Red Purple"
+  for (auto& k : keep) { if (out.length()) out += " "; out += k.second; }
+  return out;
 }
 static void applySpool(const SmResult& r) {
   TagInfo t; t.ok = true; t.mat = r.mat; t.col = r.col; t.brand = r.brand;
@@ -528,6 +557,11 @@ void smPoll() {                   // main loop: pick up a finished job
     bool sw = r.id == 2;                           // channel switch: go to that channel's newest, even if older
     if (!r.ok) {
       if (sw && r.err.startsWith("No release candidate")) { setStatus("No release yet - staying on " + verLabel(), 0xFFC040, 6000); return; }
+      if (r.forced && r.err.endsWith("error -1") && !updRetryBoot) {   // couldn't reach GitHub: restart once (fresh memory) and check again
+        logLine("Update check couldn't connect - restarting to try again");
+        prefs.putUChar("updRetry", 1); prefs.putString("bootNote", "restarted to retry the update check");
+        doRestart(); return;
+      }
       if (r.forced) { setStatus(r.err, 0xFF5050, 5000); beep(600, 150); } return;
     }
     if (sw ? bareVer(r.newVer) == bareVer(FW_VERSION) : verKey(r.newVer) <= verKey(FW_VERSION)) {
@@ -600,6 +634,16 @@ void smPoll() {                   // main loop: pick up a finished job
       break;
     case J_SETTAG: break;
     case J_SETLOC: setStatus("Spool #" + String(r.id) + " -> " + r.location, 0x40E060); break;
+    case J_EMPTY: {
+      for (size_t i = 0; i < smVendorName.size(); i++) if ((r.mode & 1) && smVendorName[i].equalsIgnoreCase(r.brand)) smVendorTare[i] = roundf(r.tare);
+      String m = String((int)roundf(r.tare)) + " g";
+      if (r.id >= 0) m = "#" + String(r.id) + " empty " + m;
+      if (r.mode & 2) m += ", archived";
+      if (!(r.mode & 3)) m = "Tag erased" + (r.id >= 0 ? ", off #" + String(r.id) : String(""));
+      setStatus(m, 0x40E060, 5000);
+      if ((r.mode & 2) && selSpool == r.id) { selSpool = -1; smTare = 0; smNeedsLabel = false; dirty = true; lastChange = millis(); }
+      break;
+    }
     case J_LABEL: if (r.id == selSpool) smNeedsLabel = r.mode != 0;
       setStatus(r.mode == 2 ? "Label #" + String(r.id) + " sent to SpoolScan" : r.mode ? "Spool #" + String(r.id) + " needs a label" : "Label done for #" + String(r.id), 0x40E060); break;
     case J_ARCHIVE: setStatus("Spool #" + String(r.id) + " archived, tag free", 0x40E060); if (selSpool == r.id) { selSpool = -1; smTare = 0; dirty = true; lastChange = millis(); } break;
