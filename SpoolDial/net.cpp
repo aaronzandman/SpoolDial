@@ -255,7 +255,8 @@ static bool smEnsureLabelField() {        // custom spool field "Needs label" (y
 static void smFreeTag(const String& uid, int keepId) {
   if (!uid.length() || !smEnsureTagField()) return;
   HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000); h.useHTTP10(true);
-  if (!h.begin(smBase() + "/spool?allow_archived=true&limit=1000")) return;
+  // only spools whose tag field contains this ID (Spoolman filters on extra fields; an older one returns them all)
+  if (!h.begin(smBase() + "/spool?allow_archived=true&limit=1000&extra." + TAG_FIELD + "=" + urlEnc(uid))) return;
   if (h.GET() != 200) { h.end(); return; }
   JsonDocument f; f[0]["id"] = true; f[0]["extra"][TAG_FIELD] = true;
   JsonDocument d; DeserializationError e = deserializeJson(d, h.getStream(), DeserializationOption::Filter(f)); h.end();
@@ -361,7 +362,7 @@ static void runJob(const SmJob& j, SmResult& r) {
     }
     case J_FINDTAG: {                                       // which spool has this tag ID?
       HTTPClient h; h.setTimeout(8000); h.setConnectTimeout(3000); h.useHTTP10(true);
-      if (!h.begin(smBase() + "/spool?limit=1000")) { r.err = "Spoolman not reachable"; return; }
+      if (!h.begin(smBase() + "/spool?limit=1000&extra." + TAG_FIELD + "=" + urlEnc(j.str))) { r.err = "Spoolman not reachable"; return; }
       code = h.GET();
       if (code != 200) { h.end(); r.err = netErr(code, "search"); r.unreachable = code < 0; return; }
       JsonDocument f; f[0]["id"] = true; f[0]["extra"][TAG_FIELD] = true;
@@ -454,7 +455,14 @@ static void runJob(const SmJob& j, SmResult& r) {
 
 void smTask(void*) {
   for (;;) {
-    if (jobPending && !resReady) { runJob(job, res); resReady = true; jobPending = false; }
+    if (jobPending && !resReady) {
+      static const char* const JN[] = { "job", "fetch", "weigh", "new spool", "ping", "update check", "list", "find tag", "tag",
+                                        "location", "archive", "lists", "upload", "install", "label", "empty spool" };   // in JobType order
+      uint32_t t0 = millis(); runJob(job, res); uint32_t dt = millis() - t0;
+      if (dt > 3000 && job.type != J_UPDCHECK && job.type != J_INSTALL)   // slow Spoolman step: note it, to see where the time goes
+        logLine(String("Spoolman ") + ((int)job.type < (int)(sizeof JN / sizeof JN[0]) ? JN[job.type] : "job") + " took " + String(dt / 1000.0f, 1) + " s");
+      resReady = true; jobPending = false;
+    }
     vTaskDelay(pdMS_TO_TICKS(30));
   }
 }
